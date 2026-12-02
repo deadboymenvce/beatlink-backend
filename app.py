@@ -332,7 +332,7 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
         # whatever its audience, cover, discography or platform link. A tiny artist with no
         # contact is shown as "Theft suspected" (low_signal, set in spotify_service); the site
         # decides what is above the producer's floor. The only rows ACRCloud itself never
-        # hands over are the ones scored under 40, untitled, or with no artist name.
+        # hands over are the ones scored under MIN_MATCH_SCORE (30, services/acrcloud_service.py), untitled, or with no artist name.
         filtered_songs = list(enriched_songs)
         dropped = []
 
@@ -440,7 +440,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.0'
+        'version': '2.0.1'
     }), 200
 
 

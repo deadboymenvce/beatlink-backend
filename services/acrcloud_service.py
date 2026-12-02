@@ -9,6 +9,9 @@ import requests
 logger = logging.getLogger(__name__)
  
  
+# Minimum ACRCloud match score (percent) for a result to be kept. 40 until 2026-12-02, 30 since (founder).
+MIN_MATCH_SCORE = 30
+
 class ACRCloudService:
     """Service to identify audio using ACR Cloud fingerprinting"""
  
@@ -138,8 +141,8 @@ class ACRCloudService:
             for music in music_list:
                 score = music.get('score', 0)
                 
-                # FILTER: Score must be >= 40
-                if score < 40:
+                # FILTER: Score must be >= MIN_MATCH_SCORE
+                if score < MIN_MATCH_SCORE:
                     logger.warning(f"⚠️ Skipping result with low score: {score:.1f}%")
                     skipped += 1
                     low_score_skipped += 1
@@ -220,7 +223,7 @@ class ACRCloudService:
             if skipped > 0:
                 logger.info(f"⚠️ Skipped {skipped} invalid results ({low_score_skipped} due to low score)")
             
-            logger.info(f"✅ Found {len(matches)} valid matches (score >= 40%)")
+            logger.info(f"✅ Found {len(matches)} valid matches (score >= {MIN_MATCH_SCORE}%)")
             
             return {'matches': matches, 'status': 'ok' if matches else 'none', 'code': 0}
             
