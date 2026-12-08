@@ -37,10 +37,11 @@ AUDIO_QUALITY = 251          # itag YouTube : opus 64 kbps
 # fichier n'est pas la au bout de 90 s, c'est que le fournisseur est en panne, et attendre
 # davantage ne fait que retarder l'echec.
 PREP_BUDGET_S = 90
-# A longer clip (several ACRCloud samples cut from one download) takes the provider longer to
-# prepare: measured 115 s for a whole video against 40 s for 30 s of it (20/08). Its budget is
-# therefore larger; the 300 s ceiling of a whole job still bounds everything.
-LONG_PREP_BUDGET_S = 150
+# A longer clip (several ACRCloud samples cut from one download). The provider builds the file BEFORE
+# it answers with the links, so the file is there at once: at most 1.2 s after them on 38 scans from
+# 24/11 to 07/12. The one scan that waited (08/12) got links to a file that never came, through 150 s.
+# 30 s is therefore enough; past it, the caller falls back to the single 30 s sample (founder, 08/12).
+LONG_PREP_BUDGET_S = 30
 POLL_EVERY_S = 3
 SEGMENT_LEN_S = 30
 # Shorter than this and a sample is just the tail of the clip: not worth an ACRCloud request.
