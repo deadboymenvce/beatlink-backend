@@ -109,6 +109,11 @@ ALT_SOURCE_PLANS = None  # None = every plan; a set would restrict to those plan
 SEGMENT_STARTS_S = (30, 80, 130)   # where each 30 s sample starts, in seconds
 
 
+# The date filter covers only the matches ACRCloud scored under this (founder, 2026-12-12): from 30% up, a song released
+# before the beat stays in the results.
+DATE_FILTER_BELOW = 30
+
+
 def released_before_beat(release_date, published_at):
     """Whether a song came out before the beat went online, so it cannot have been made on it (founder, 2026-12-12:
     the date is the one absolute proof). release_date is ACRCloud's 'YYYY-MM-DD', 'YYYY-MM' or 'YYYY'; it is
@@ -256,9 +261,10 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
         def _identify(path, start):
             t = time.time()
             res = acrcloud_service.identify_audio_ex(path)
-            # A song released before the beat went online is not one of its buyers: dropped here, so the window
+            # A song scored under DATE_FILTER_BELOW and released before the beat went online is not one of its buyers: dropped here, so the window
             # counts only real candidates when the stop rules below decide whether to send the next one.
-            kept = [m for m in res['matches'] if not released_before_beat(m.get('release_date'), published_at)]
+            kept = [m for m in res['matches'] if (m.get('score') or 0) >= DATE_FILTER_BELOW
+                    or not released_before_beat(m.get('release_date'), published_at)]
             early = [m for m in res['matches'] if m not in kept]
             dropped_early.extend(early)
             seg_report.append({'start': start, 'count': len(kept), 'dropped_before_beat': len(early),
@@ -466,7 +472,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.3'
+        'version': '2.0.4'
     }), 200
 
 

@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 # Minimum ACRCloud match score (percent) for a result to be kept. 40 until 2026-12-02, 30 since (founder).
 # 30 -> 25 on 2026-12-12 (founder): on 5 beats, the results scored 25 to 28 that were released AFTER their beat
 # were heard as the right beat 6 times out of 7; the ones released BEFORE it (18 of 25) are dropped by
-# released_before_beat in app.py, whatever their score.
+# released_before_beat in app.py (matches under 30% only, DATE_FILTER_BELOW).
 MIN_MATCH_SCORE = 25
 
 class ACRCloudService:
