@@ -281,7 +281,9 @@ class YouTubeService:
                 'author': snippet.get('channelTitle', 'Unknown Author'),
                 'views': int(statistics.get('viewCount', 0)),
                 'thumbnail': thumbnail,
-                'duration': 0
+                'duration': 0,
+                # ISO time the video went online: a song released before it cannot be one of its buyers.
+                'published_at': snippet.get('publishedAt'),
             }
             
         except requests.exceptions.Timeout:

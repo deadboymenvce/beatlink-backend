@@ -10,7 +10,10 @@ logger = logging.getLogger(__name__)
  
  
 # Minimum ACRCloud match score (percent) for a result to be kept. 40 until 2026-12-02, 30 since (founder).
-MIN_MATCH_SCORE = 30
+# 30 -> 25 on 2026-12-12 (founder): on 5 beats, the results scored 25 to 28 that were released AFTER their beat
+# were heard as the right beat 6 times out of 7; the ones released BEFORE it (18 of 25) are dropped by
+# released_before_beat in app.py, whatever their score.
+MIN_MATCH_SCORE = 25
 
 class ACRCloudService:
     """Service to identify audio using ACR Cloud fingerprinting"""
@@ -215,7 +218,10 @@ class ACRCloudService:
                     'deezer_id': deezer_id,
                     'youtube_vid': youtube_vid,
                     'isrc': isrc,
-                    'score': score
+                    'score': score,
+                    # 'YYYY-MM-DD' (sometimes 'YYYY-MM' or 'YYYY', or empty): a song released before the beat
+                    # went online cannot have been made on it (app.py, released_before_beat).
+                    'release_date': str(music.get('release_date') or '').strip(),
                 }
                 
                 matches.append(match)

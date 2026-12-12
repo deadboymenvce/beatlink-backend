@@ -109,6 +109,18 @@ ALT_SOURCE_PLANS = None  # None = every plan; a set would restrict to those plan
 SEGMENT_STARTS_S = (30, 80, 130)   # where each 30 s sample starts, in seconds
 
 
+def released_before_beat(release_date, published_at):
+    """Whether a song came out before the beat went online, so it cannot have been made on it (founder, 2026-12-12:
+    the date is the one absolute proof). release_date is ACRCloud's 'YYYY-MM-DD', 'YYYY-MM' or 'YYYY'; it is
+    compared at its own precision, so a song dated only '2026' is never dropped for a beat of 2026. An unknown
+    date on either side keeps the song."""
+    rd = (release_date or '').strip()
+    beat = (published_at or '').strip()[:10]
+    if len(beat) != 10 or len(rd) not in (4, 7, 10) or not rd[:4].isdigit():
+        return False
+    return rd < beat[:len(rd)]
+
+
 def _after_first_window(first_count, low_potential):
     """What to do once the FIRST window has been identified:
       - 'rest'  it found something: send every other window (an artist may have used only part
@@ -238,12 +250,21 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
         t_acr = time.time()
         seg_report = []
 
+        published_at = video_info.get('published_at')
+        dropped_early = []
+
         def _identify(path, start):
             t = time.time()
             res = acrcloud_service.identify_audio_ex(path)
-            seg_report.append({'start': start, 'count': len(res['matches']), 'status': res['status'],
+            # A song released before the beat went online is not one of its buyers: dropped here, so the window
+            # counts only real candidates when the stop rules below decide whether to send the next one.
+            kept = [m for m in res['matches'] if not released_before_beat(m.get('release_date'), published_at)]
+            early = [m for m in res['matches'] if m not in kept]
+            dropped_early.extend(early)
+            seg_report.append({'start': start, 'count': len(kept), 'dropped_before_beat': len(early),
+                               'status': res['status'] if kept or not early else 'none',
                                'code': res['code'], 'secs': round(time.time() - t, 1)})
-            return res['matches']
+            return kept
 
         compare_report = None
         if seg_files:
@@ -288,6 +309,11 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
                                                  'artists': sorted({(m.get('artists') or '').lower() for m in res['matches']})}
             youtube_service.cleanup_audio(audio_path)
         acr_secs = round(time.time() - t_acr, 1)
+        if dropped_early:
+            scan_log.log('acrcloud', f'{len(dropped_early)} match(es) released before the beat went online dropped', data={
+                'beat_published_at': published_at,
+                'dropped': [{'title': m.get('title'), 'artists': m.get('artists'), 'release_date': m.get('release_date'),
+                             'score': m.get('score')} for m in dropped_early][:20]})
 
         if not matches:
             logger.info("ℹ️ No matches found in ACR Cloud")
@@ -332,7 +358,7 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
         # whatever its audience, cover, discography or platform link. A tiny artist with no
         # contact is shown as "Theft suspected" (low_signal, set in spotify_service); the site
         # decides what is above the producer's floor. The only rows ACRCloud itself never
-        # hands over are the ones scored under MIN_MATCH_SCORE (30, services/acrcloud_service.py), untitled, or with no artist name.
+        # hands over are the ones scored under MIN_MATCH_SCORE (25, services/acrcloud_service.py), released before the beat (released_before_beat), untitled, or with no artist name.
         filtered_songs = list(enriched_songs)
         dropped = []
 
@@ -440,7 +466,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.2'
+        'version': '2.0.3'
     }), 200
 
 
