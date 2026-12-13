@@ -113,6 +113,15 @@ SEGMENT_STARTS_S = (30, 80, 130)   # where each 30 s sample starts, in seconds
 # (founder, 2026-12-13). The margin covers a beat re-uploaded after an artist had already used it.
 DATE_FILTER_MARGIN_MONTHS = 6
 
+# Noisy beat (founder, 2026-12-13): when at least NOISY_BEAT_SHARE of the matches ACRCloud returned for a scan were
+# released before the beat, ACRCloud is matching a common element (a drum loop, a kit, a sample) rather than this
+# beat, so the remaining matches scored under NOISY_BEAT_KEEP_FROM are noise too and are dropped. An artist who
+# really rapped over the beat is matched strongly and stays. Measured 2026-12-13: "minuit" 13 of 14 dropped (93%),
+# its one survivor (31%) a false positive; "RESEAUX" 26 of 29 (90%), its 40% survivor false, 88% and 82% right;
+# "No Strangers" 50-63% and "Silent Threat" 20%, untouched.
+NOISY_BEAT_SHARE = 0.75
+NOISY_BEAT_KEEP_FROM = 50
+
 
 def _months_before(date_str, months):
     """'YYYY-MM-DD' minus `months` calendar months, the day clamped to the target month's length."""
@@ -334,6 +343,18 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
                 'dropped': [{'title': m.get('title'), 'artists': m.get('artists'), 'release_date': m.get('release_date'),
                              'score': m.get('score')} for m in dropped_early][:20]})
 
+        kept_total = sum(w.get('count', 0) for w in seg_report)
+        dropped_total = sum(w.get('dropped_before_beat', 0) for w in seg_report)
+        if matches and dropped_total and dropped_total / (dropped_total + kept_total) >= NOISY_BEAT_SHARE:
+            noise = [m for m in matches if (m.get('score') or 0) < NOISY_BEAT_KEEP_FROM]
+            if noise:
+                matches = [m for m in matches if (m.get('score') or 0) >= NOISY_BEAT_KEEP_FROM]
+                scan_log.log('acrcloud', f'Noisy beat ({dropped_total} of {dropped_total + kept_total} matches released before it): '
+                             f'{len(noise)} match(es) under {NOISY_BEAT_KEEP_FROM}% dropped', data={
+                                 'dropped_before_beat': dropped_total, 'kept_by_date': kept_total,
+                                 'dropped': [{'title': m.get('title'), 'artists': m.get('artists'), 'release_date': m.get('release_date'),
+                                              'score': m.get('score')} for m in noise][:20]})
+
         if not matches:
             logger.info("ℹ️ No matches found in ACR Cloud")
             scan_log.warn('acrcloud', 'ACRCloud returned 0 matches — no buyers for this beat', data={'secs': acr_secs, 'segments': seg_report})
@@ -485,7 +506,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.5'
+        'version': '2.0.6'
     }), 200
 
 
