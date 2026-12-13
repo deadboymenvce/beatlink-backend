@@ -109,21 +109,35 @@ ALT_SOURCE_PLANS = None  # None = every plan; a set would restrict to those plan
 SEGMENT_STARTS_S = (30, 80, 130)   # where each 30 s sample starts, in seconds
 
 
-# The date filter covers only the matches ACRCloud scored under this (founder, 2026-12-12): from 30% up, a song released
-# before the beat stays in the results.
-DATE_FILTER_BELOW = 30
+# A song released more than this many months before the beat went online is dropped, whatever its score
+# (founder, 2026-12-13). The margin covers a beat re-uploaded after an artist had already used it.
+DATE_FILTER_MARGIN_MONTHS = 6
+
+
+def _months_before(date_str, months):
+    """'YYYY-MM-DD' minus `months` calendar months, the day clamped to the target month's length."""
+    y, m, d = int(date_str[:4]), int(date_str[5:7]), int(date_str[8:10])
+    total = y * 12 + (m - 1) - months
+    y, m = total // 12, total % 12 + 1
+    days = [31, 29 if (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+    return '%04d-%02d-%02d' % (y, m, min(d, days))
 
 
 def released_before_beat(release_date, published_at):
-    """Whether a song came out before the beat went online, so it cannot have been made on it (founder, 2026-12-12:
-    the date is the one absolute proof). release_date is ACRCloud's 'YYYY-MM-DD', 'YYYY-MM' or 'YYYY'; it is
-    compared at its own precision, so a song dated only '2026' is never dropped for a beat of 2026. An unknown
-    date on either side keeps the song."""
+    """Whether a song came out more than DATE_FILTER_MARGIN_MONTHS before the beat went online, so it cannot have
+    been made on it (founder, 2026-12-12: the date is the one absolute proof; 2026-12-13: every score, 6-month
+    margin for re-uploads). release_date is ACRCloud's 'YYYY-MM-DD', 'YYYY-MM' or 'YYYY'; it is compared at its
+    own precision, so a song dated only by month or year is dropped only if that whole month or year is before the
+    cutoff. An unknown date on either side keeps the song."""
     rd = (release_date or '').strip()
     beat = (published_at or '').strip()[:10]
-    if len(beat) != 10 or len(rd) not in (4, 7, 10) or not rd[:4].isdigit():
+    if len(beat) != 10 or not beat[:4].isdigit() or len(rd) not in (4, 7, 10) or not rd[:4].isdigit():
         return False
-    return rd < beat[:len(rd)]
+    try:
+        cutoff = _months_before(beat, DATE_FILTER_MARGIN_MONTHS)
+    except ValueError:
+        return False
+    return rd < cutoff[:len(rd)]
 
 
 def _after_first_window(first_count, low_potential):
@@ -261,10 +275,9 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
         def _identify(path, start):
             t = time.time()
             res = acrcloud_service.identify_audio_ex(path)
-            # A song scored under DATE_FILTER_BELOW and released before the beat went online is not one of its buyers: dropped here, so the window
-            # counts only real candidates when the stop rules below decide whether to send the next one.
-            kept = [m for m in res['matches'] if (m.get('score') or 0) >= DATE_FILTER_BELOW
-                    or not released_before_beat(m.get('release_date'), published_at)]
+            # A song released more than DATE_FILTER_MARGIN_MONTHS before the beat went online is not one of its buyers, whatever its score:
+            # dropped here, so the window counts only real candidates when the stop rules below decide whether to send the next one.
+            kept = [m for m in res['matches'] if not released_before_beat(m.get('release_date'), published_at)]
             early = [m for m in res['matches'] if m not in kept]
             dropped_early.extend(early)
             seg_report.append({'start': start, 'count': len(kept), 'dropped_before_beat': len(early),
@@ -316,7 +329,7 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
             youtube_service.cleanup_audio(audio_path)
         acr_secs = round(time.time() - t_acr, 1)
         if dropped_early:
-            scan_log.log('acrcloud', f'{len(dropped_early)} match(es) released before the beat went online dropped', data={
+            scan_log.log('acrcloud', f'{len(dropped_early)} match(es) released over 6 months before the beat went online dropped', data={
                 'beat_published_at': published_at,
                 'dropped': [{'title': m.get('title'), 'artists': m.get('artists'), 'release_date': m.get('release_date'),
                              'score': m.get('score')} for m in dropped_early][:20]})
@@ -472,7 +485,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.4'
+        'version': '2.0.5'
     }), 200
 
 
