@@ -35,6 +35,7 @@ class SpotifyService:
         self.google_search_key = os.getenv("RAPIDAPI_KEY_GOOGLE_SEARCH")
         self.token = None
         self.token_expires_at = 0
+        self.track_blocked_until = 0  # Spotify refuses /v1/tracks until then (429), see _get_track_details
         self.cache = {}  # Cache format: {artist_id: {'data': {...}, 'timestamp': 123}}
 
         if all([self.client_id, self.client_secret]):
@@ -113,6 +114,10 @@ class SpotifyService:
         else:
             track_id = spotify_id
         
+        # Rate limited (2026-12-17: 24 h at once): asking again answers nothing and can only prolong it.
+        if time.time() < self.track_blocked_until:
+            return {}
+
         token = self._get_token()
         if not token:
             return {}
@@ -126,6 +131,12 @@ class SpotifyService:
             
             if response.status_code != 200:
                 logger.warning(f"⚠️ Spotify API error for track {track_id}: {response.status_code}")
+                if response.status_code == 429:
+                    try:
+                        wait = int(response.headers.get('Retry-After') or 5)
+                    except ValueError:
+                        wait = 5
+                    self.track_blocked_until = time.time() + wait
                 return {}
             
             data = response.json()
@@ -684,6 +695,42 @@ class SpotifyService:
         except Exception:
             return {}
 
+    def _spotify_search_tracks(self, query, limit=1):
+        """Tracks of a Spotify search, [] on any failure. The search endpoint has its own rate limit: it kept
+        answering on 2026-12-17 while /v1/tracks was refused for 24 hours."""
+        token = self._get_token()
+        if not token:
+            return []
+        try:
+            r = requests.get(
+                "https://api.spotify.com/v1/search",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": query, "type": "track", "limit": limit},
+                timeout=8,
+            )
+            if r.status_code != 200:
+                return []
+            return [t for t in (((r.json() or {}).get('tracks') or {}).get('items') or []) if t]
+        except Exception as e:
+            logger.warning(f"⚠️ Spotify search failed for {query}: {e}")
+            return []
+
+    @staticmethod
+    def _details_of(t):
+        """A track object of the Web API in the shape of _get_track_details."""
+        album = t.get('album') or {}
+        images = album.get('images') or []
+        cover_url = next((i.get('url', '') for i in images if i.get('height') == 300), '') or (images[0].get('url', '') if images else '')
+        artists = t.get('artists') or []
+        return {
+            'spotify_url': f"https://open.spotify.com/track/{t.get('id')}",
+            'cover_url': cover_url,
+            'release_date': album.get('release_date', ''),
+            'spotify_author_ID': artists[0]['id'] if artists else None,
+            'artist_name': artists[0]['name'] if artists else None,
+            'label': album.get('label', ''),
+        }
+
     def _spotify_track_by_isrc(self, isrc):
         """Resolve an exact recording on Spotify from its ISRC.
 
@@ -691,45 +738,28 @@ class SpotifyService:
         the normal enrichment path (artist scrape → listeners, city, Instagram) with no
         special-casing downstream. Exactness is the whole point: an ISRC identifies one
         recording, so unlike a title+artist search there is no homonym risk."""
-        if not isrc:
-            return {}
-        token = self._get_token()
-        if not token:
-            return {}
-        try:
-            r = requests.get(
-                "https://api.spotify.com/v1/search",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"q": f"isrc:{isrc}", "type": "track", "limit": 1},
-                timeout=8,
-            )
-            if r.status_code != 200:
-                return {}
-            items = ((r.json() or {}).get('tracks') or {}).get('items') or []
-            if not items:
-                return {}
-            t = items[0]
-            album = t.get('album') or {}
-            images = album.get('images') or []
-            cover_url = ''
-            for img in images:
-                if img.get('height') == 300:
-                    cover_url = img.get('url', '')
-                    break
-            if not cover_url and images:
-                cover_url = images[0].get('url', '')
-            artists = t.get('artists') or []
-            return {
-                'spotify_url': f"https://open.spotify.com/track/{t.get('id')}",
-                'cover_url': cover_url,
-                'release_date': album.get('release_date', ''),
-                'spotify_author_ID': artists[0]['id'] if artists else None,
-                'artist_name': artists[0]['name'] if artists else None,
-                'label': album.get('label', ''),
-            }
-        except Exception as e:
-            logger.warning(f"⚠️ ISRC lookup failed for {isrc}: {e}")
-            return {}
+        items = self._spotify_search_tracks(f"isrc:{isrc}") if isrc else []
+        return self._details_of(items[0]) if items else {}
+
+    def _track_details_or_search(self, match):
+        """The details of a match ACRCloud linked to Spotify. When /v1/tracks refuses to answer, the row used to come back
+        with no artist, no cover and no listeners; the same recording is then read through the search endpoint: by its ISRC,
+        else by title and artist, kept only if the result is the very track ACRCloud named."""
+        details = self._get_track_details(match['spotify_id'])
+        if details:
+            return details
+        track_id = match['spotify_id'].split(':')[-1]
+        found = self._spotify_track_by_isrc(match.get('isrc'))
+        if not found:
+            first_artist = (match.get('artists') or '').split(',')[0].strip()
+            items = self._spotify_search_tracks(f"{match.get('title', '')} {first_artist}".strip(), limit=10)
+            same = next((t for t in items if t.get('id') == track_id), None)
+            found = self._details_of(same) if same else {}
+        if found:
+            # ACRCloud's own link is kept: the same recording can be filed under several track ids.
+            found['spotify_url'] = f"https://open.spotify.com/track/{track_id}"
+            logger.info(f"🔁 '{match.get('title')}' read through the search, the track endpoint did not answer")
+        return found
 
     def enrich_tracks(self, matches, min_monthly_listeners=0):
         """
@@ -758,7 +788,7 @@ class SpotifyService:
         self._get_token()
         with ThreadPoolExecutor(max_workers=ENRICH_MAX_WORKERS) as ex:
             details_list = list(ex.map(
-                lambda m: self._get_track_details(m['spotify_id']) if m.get('spotify_id') else None,
+                lambda m: self._track_details_or_search(m) if m.get('spotify_id') else None,
                 matches
             ))
 

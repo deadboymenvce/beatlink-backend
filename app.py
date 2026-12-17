@@ -506,7 +506,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.7'
+        'version': '2.0.8'
     }), 200
 
 
