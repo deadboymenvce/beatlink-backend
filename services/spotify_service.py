@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import logging
@@ -741,15 +742,43 @@ class SpotifyService:
         items = self._spotify_search_tracks(f"isrc:{isrc}") if isrc else []
         return self._details_of(items[0]) if items else {}
 
+    def _track_from_embed(self, track_id):
+        """A track read from Spotify's public player page (open.spotify.com/embed), by its exact id: no key, so the app's own
+        rate limit does not apply. Same shape as _get_track_details, {} when the page cannot be read."""
+        try:
+            r = requests.get(f"https://open.spotify.com/embed/track/{track_id}", headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S) if r.status_code == 200 else None
+            if not m:
+                return {}
+            e = json.loads(m.group(1))['props']['pageProps']['state']['data']['entity']
+            artist = (e.get('artists') or [{}])[0]
+            artist_id = (artist.get('uri') or '').split(':')[-1]
+            if not artist_id:
+                return {}
+            images = (e.get('visualIdentity') or {}).get('image') or []
+            cover = next((i.get('url', '') for i in images if i.get('maxHeight') == 300), '') or (images[0].get('url', '') if images else '')
+            return {
+                'spotify_url': f"https://open.spotify.com/track/{track_id}",
+                'cover_url': cover,
+                'release_date': ((e.get('releaseDate') or {}).get('isoString') or '')[:10],
+                'spotify_author_ID': artist_id,
+                'artist_name': artist.get('name'),
+                'label': '',
+            }
+        except Exception as e:
+            logger.warning(f"⚠️ Spotify player page not read for {track_id}: {e}")
+            return {}
+
     def _track_details_or_search(self, match):
         """The details of a match ACRCloud linked to Spotify. When /v1/tracks refuses to answer, the row used to come back
-        with no artist, no cover and no listeners; the same recording is then read through the search endpoint: by its ISRC,
+        with no artist, no cover and no listeners; the same track is then read from Spotify's public player page, by its id,
+        else through the search endpoint: by its ISRC,
         else by title and artist, kept only if the result is the very track ACRCloud named."""
         details = self._get_track_details(match['spotify_id'])
         if details:
             return details
         track_id = match['spotify_id'].split(':')[-1]
-        found = self._spotify_track_by_isrc(match.get('isrc'))
+        found = self._track_from_embed(track_id) or self._spotify_track_by_isrc(match.get('isrc'))
         if not found:
             first_artist = (match.get('artists') or '').split(',')[0].strip()
             items = self._spotify_search_tracks(f"{match.get('title', '')} {first_artist}".strip(), limit=10)
@@ -758,7 +787,7 @@ class SpotifyService:
         if found:
             # ACRCloud's own link is kept: the same recording can be filed under several track ids.
             found['spotify_url'] = f"https://open.spotify.com/track/{track_id}"
-            logger.info(f"🔁 '{match.get('title')}' read through the search, the track endpoint did not answer")
+            logger.info(f"🔁 '{match.get('title')}' read without the track endpoint, which did not answer")
         return found
 
     def enrich_tracks(self, matches, min_monthly_listeners=0):
