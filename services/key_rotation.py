@@ -1,7 +1,9 @@
 import os
+import time
 import logging
 import threading
-from services.api_usage_tracker import record_api_usage, fetch_spent_labels, record_key_unusable
+from services.api_usage_tracker import (record_api_usage, fetch_spent_until, record_key_unusable,
+                                        RESUBSCRIBE_RECHECK_S)
 
 logger = logging.getLogger(__name__)
 
@@ -26,21 +28,34 @@ POOL_ACCOUNTS = [
     ("bryanquibo.d@gmail.com", "RAPIDAPI_KEY_POOL_8"),
 ]
 
+# A key is retried this long after the reset RapidAPI announced, so a clock a few seconds off
+# does not ask again just before the new month opens.
+RESET_MARGIN_S = 60
+
+# A 429 that carries no "quota at zero" header is the provider asking to slow down, not the end
+# of the month: the key only steps aside for this long.
+THROTTLE_PAUSE_S = 15 * 60
+
 
 class KeyRotator:
     """
-    Waterfalls a RapidAPI-backed call through an ordered list of (label, key) accounts:
-    the primary first, then the shared pool above, advancing to the next one the moment
-    the current key's own X-RateLimit-Requests-Remaining header reports 1 or fewer left.
-    Never advances on a guess — only on the real quota signal RapidAPI itself sends back.
+    Picks the RapidAPI account of every call: always the FIRST account of the ordered list
+    (the primary, then the shared pool above) that is usable right now.
 
-    One instance per API (constructed with that API's own primary key + the shared pool),
-    so two APIs rotating through the same physical accounts still track and switch
-    independently — one can be three keys deep while the other is still on its first.
+    An account steps aside on a real signal only, and always for a known time:
+      * its own X-RateLimit-Requests-Remaining header reports 1 or fewer left: until the reset
+        RapidAPI announces in X-RateLimit-Requests-Reset;
+      * a 403, "not subscribed to this API": RESUBSCRIBE_RECHECK_S, because a human can
+        subscribe the account at any moment;
+      * a 429 with quota left: THROTTLE_PAUSE_S.
 
-    Advances forward only: once past a key it never returns to it mid-cycle. That's a
-    deliberate simplification (no reset-detection), acceptable since the point is
-    surviving one billing cycle, not indefinitely cycling.
+    When that time is over the account is usable again by itself, and since the list is read
+    from the top on every call, the rotation comes back to the first account as soon as it has
+    reset. No restart, no manual step (founder, 2026-12-17: before, a reset account was only
+    picked up by the next restart of the engine).
+
+    One instance per API (constructed with that API's own primary key + the shared pool), so
+    two APIs rotating through the same physical accounts still track and switch independently.
     """
 
     def __init__(self, api_name, primary_label, primary_env_var):
@@ -48,144 +63,114 @@ class KeyRotator:
         accounts = [(primary_label, os.getenv(primary_env_var))] + [
             (label, os.getenv(env_var)) for label, env_var in POOL_ACCOUNTS
         ]
-        # Drop any slot whose env var isn't set yet — lets the pool be filled in
-        # gradually (e.g. only slots 2-3 configured on Render so far) without the
-        # rotator ever handing back an empty key.
+        # Drop any slot whose env var isn't set yet, so the pool can be filled in gradually
+        # without the rotator ever handing back an empty key.
         self.accounts = [(label, key) for label, key in accounts if key]
-        self.idx = 0
-        # Every mutation of idx happens under this lock. Without it, the 4 parallel enrichment
-        # workers each observed the SAME exhausted key and each advanced idx by one, so the
-        # cursor jumped four slots on a single key's failure and silently skipped three
-        # perfectly good accounts without ever calling them. Observed live on 2026-08-14:
-        # four consecutive "'Primary' down to -1 — switching to X" lines inside 94ms, after
-        # which 777asthma/pluggzhawkins/ryuklol724 had zero recorded usage because they were
-        # never actually used.
+        # Every read and write of _spent_until happens under this lock: the enrichment runs 4
+        # workers in parallel on the same rotator.
         self._lock = threading.Lock()
-        # Labels known to be unusable: quota at zero, or a 403 meaning the account is not
-        # subscribed to this particular API. Seeded from api_usage_status so a restart
-        # inherits what the previous process already paid to discover — otherwise the cursor
-        # returned to slot 1 on every redeploy and every scan re-opened by burning requests
-        # on a key that was already dead. Starting position is the first key NOT in this set.
-        #
-        # fetch_spent_labels is time-aware (added 2026-09-14): a row past its reported quota
-        # reset, or a 403 old enough that the account may have been subscribed since, is left
-        # out of this set so THIS restart gets to retry it — not just the next one. Once
-        # seeded, though, this set only ever grows for the rest of THIS process's life (see
-        # _advance_locked): a key that comes back mid-run (quota resets, a subscription lands)
-        # is only picked up again on the next restart/redeploy, not live.
-        self._spent = fetch_spent_labels(api_name)
-        if self._spent:
-            while self.idx < len(self.accounts) and self.accounts[self.idx][0] in self._spent:
-                self.idx += 1
-            skipped = [l for l, _ in self.accounts if l in self._spent]
-            logger.info(f"⏭️ KeyRotator for {api_name}: skipping {len(skipped)} already-spent account(s) at startup [{', '.join(skipped)}]")
+        # label -> epoch seconds at which the account may be used again. Seeded from
+        # api_usage_status so a restart inherits what the previous process already learned.
+        self._spent_until = fetch_spent_until(api_name)
+        with self._lock:
+            usable = self._usable_locked()
         if not self.accounts:
             logger.error(f"❌ KeyRotator for {api_name}: no keys configured at all (checked {primary_env_var} + the shared pool)")
-        elif len(self.accounts) == 1:
-            logger.info(f"ℹ️ KeyRotator for {api_name}: only {self.accounts[0][0]} configured, no fallback available yet")
-        elif self.idx >= len(self.accounts):
-            logger.error(f"❌ KeyRotator for {api_name}: all {len(self.accounts)} configured account(s) are already out of quota — enrichment will be skipped, not retried")
+        elif not usable:
+            logger.error(f"❌ KeyRotator for {api_name}: all {len(self.accounts)} configured account(s) are set aside, next one back {self._next_back()}")
         else:
             labels = ', '.join(label for label, _ in self.accounts)
-            # Reports the key it will ACTUALLY start on, which is no longer necessarily the
-            # first one now that spent accounts are skipped up front.
-            logger.info(f"✅ KeyRotator for {api_name}: {len(self.accounts)} account(s) configured [{labels}], starting on {self.accounts[self.idx][0]}")
+            aside = [l for l, _ in self.accounts if l in self._spent_until]
+            logger.info(f"✅ KeyRotator for {api_name}: {len(self.accounts)} account(s) configured [{labels}], "
+                        f"starting on {usable[0][0]}, set aside: [{', '.join(aside)}]")
+
+    def _usable_locked(self):
+        """Accounts usable right now, in order. Caller holds the lock. An account whose time
+        is over comes back here: this is the only place, and every call goes through it."""
+        now = time.time()
+        for label in [l for l, until in self._spent_until.items() if now >= until]:
+            del self._spent_until[label]
+            logger.info(f"⏰ {self.api_name}: '{label}' is back in the rotation")
+        return [(label, key) for label, key in self.accounts if label not in self._spent_until]
+
+    def _next_back(self):
+        if not self._spent_until:
+            return 'unknown'
+        return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(min(self._spent_until.values())))
 
     def current(self):
         """(label, key) for the account this call should use right now. (None, None) when
-        nothing is configured, or when every configured account is already spent."""
+        nothing is configured, or when every configured account is set aside."""
         with self._lock:
-            return self._current_locked()
+            usable = self._usable_locked()
+        return usable[0] if usable else (None, None)
 
-    def _current_locked(self):
-        if not self.accounts or self.idx >= len(self.accounts):
-            return (None, None)
-        return self.accounts[self.idx]
-
-    def _advance_locked(self, reason, from_label):
-        """Move to the next account that hasn't already been written off. Caller holds the
-        lock. Leaves idx past the end when nothing usable is left, which makes current()
-        return (None, None) and lets callers stop instead of retrying into a wall."""
-        self._spent.add(from_label)
-        while self.idx < len(self.accounts) and self.accounts[self.idx][0] in self._spent:
-            self.idx += 1
-        if self.idx >= len(self.accounts):
-            logger.error(f"❌ {self.api_name}: '{from_label}' {reason} and no account is left — every key is spent")
-            return False
-        logger.warning(f"⚠️ {self.api_name}: '{from_label}' {reason} — switching to '{self.accounts[self.idx][0]}'")
-        return True
+    def _set_aside(self, label, seconds, reason):
+        """Take `label` out of the rotation for `seconds`. Returns (retry, fresh): `retry` is
+        True when another account can take the call now, `fresh` when this very call is the one
+        that set it aside. Safe for parallel workers: the second one to report the same account
+        changes nothing, and is still told to retry on the next account."""
+        with self._lock:
+            fresh = label not in self._spent_until
+            if fresh:
+                self._spent_until[label] = time.time() + seconds
+            usable = self._usable_locked()
+            if fresh and usable:
+                logger.warning(f"⚠️ {self.api_name}: '{label}' {reason} — switching to '{usable[0][0]}'")
+            elif fresh:
+                logger.error(f"❌ {self.api_name}: '{label}' {reason} and no account is left, next one back {self._next_back()}")
+        return bool(usable), fresh
 
     def note_response(self, headers, used_label=None):
-        """Call once per response from a request made with current()'s key.
+        """Call once per response, with the label that made the call. Records the quota the
+        response reports, and sets the account aside until its reset when it is nearly empty.
 
-        `used_label` is the label that actually made this call. It is what makes the advance
-        race-safe: a response from a key that some other thread has already moved past must
-        not advance the cursor a second time. Callers that don't pass it keep the old
-        (unsafe) behaviour, so it is threaded through explicitly at every call site.
-
-        Returns True when a switch happened, i.e. an immediate retry on the new key is
-        worth making. Returns False when nothing changed or nothing is left.
-        """
-        with self._lock:
-            label, _key = self._current_locked()
-            record_label = used_label or label
-        if record_label is None:
+        Returns True when an immediate retry on another account is worth making."""
+        if used_label is None:
+            used_label = self.current()[0]
+        if used_label is None:
             return False
-        record_api_usage(self.api_name, headers, key_label=record_label)
+        record_api_usage(self.api_name, headers, key_label=used_label)
 
-        remaining = headers.get('X-RateLimit-Requests-Remaining')
-        try:
-            remaining = int(remaining)
-        except (TypeError, ValueError):
+        def to_int(name):
+            try:
+                return int(headers.get(name))
+            except (TypeError, ValueError):
+                return None
+
+        remaining = to_int('X-RateLimit-Requests-Remaining')
+        if remaining is None or remaining > 1:
             return False
 
-        if remaining > 1:
+        reset = to_int('X-RateLimit-Requests-Reset')
+        seconds = (max(reset, 0) + RESET_MARGIN_S) if reset is not None else RESUBSCRIBE_RECHECK_S
+        retry, _ = self._set_aside(used_label, seconds, f"down to {remaining} request(s) left")
+        return retry
+
+    def mark_unusable(self, used_label, reason, throttled=False):
+        """Set an account aside on a signal that carries no quota figure: a 403 (the account is
+        not subscribed to this API), or with throttled=True a 429 while quota is left.
+
+        Returns True when another account can take the call."""
+        if used_label is None:
             return False
-
-        with self._lock:
-            active_label, _ = self._current_locked()
-            # Stale response: this key was already retired by another worker. Recording its
-            # usage above is still correct, advancing again is not.
-            if active_label is None or (used_label is not None and used_label != active_label):
-                return False
-            return self._advance_locked(f"down to {remaining} request(s) left", active_label)
-
-    def mark_unusable(self, used_label, reason):
-        """Retire a key on a signal that carries no quota headers at all — in practice a 403,
-        which on RapidAPI means this account is not subscribed to this API. Left in rotation
-        it would be retried forever and block every account behind it.
-
-        Returns True when another account took its place."""
-        with self._lock:
-            active_label, _ = self._current_locked()
-            if active_label is None or (used_label is not None and used_label != active_label):
-                return False
-            switched = self._advance_locked(reason, active_label)
-        # Hors du verrou : c'est un appel reseau, et le tenir sous le verrou bloquerait les
-        # quatre travailleurs paralleles de l'enrichissement pendant sa duree.
-        #
-        # Sans cette ligne la mise a l'ecart ne vivait qu'en memoire, donc mourait avec le
-        # processus. Render arrete le service au repos, et chaque reveil repayait la meme
-        # decouverte : un 403 sur la premiere cle avant de passer a la bonne.
-        record_key_unusable(self.api_name, active_label)
-        return switched
+        retry, fresh = self._set_aside(
+            used_label, THROTTLE_PAUSE_S if throttled else RESUBSCRIBE_RECHECK_S, reason)
+        # Outside the lock: a network call, which must not block the 4 parallel workers.
+        # Written so the next process knows too. Not for a throttle: that table would then
+        # show the account as not subscribed.
+        if fresh and not throttled:
+            record_key_unusable(self.api_name, used_label)
+        return retry
 
     def usable_accounts(self, limit=None):
-        """Every account still worth trying, starting at the cursor, WITHOUT mutating
-        anything. For callers that want to try several keys inside a single operation
-        rather than one per call.
-
-        The distinction from current()/note_response matters: those exist for "this key is
-        finished, move on permanently". This is for "this key answered but the work still
-        failed, let me try a sibling" — a failed download says nothing about the key's quota,
-        so writing it off would retire a perfectly good account over one bad video.
-        """
+        """Every account worth trying now, in order, without changing anything. For a caller
+        that tries several keys inside a single operation: a failed download says nothing about
+        the key's quota, so it must not set the account aside."""
         with self._lock:
-            out = [(label, key) for label, key in self.accounts[self.idx:] if label not in self._spent]
+            out = self._usable_locked()
         return out[:limit] if limit else out
 
     def all_spent(self):
-        """True once no usable account remains — callers should stop retrying entirely
-        rather than burn attempts against keys already known to be dead."""
-        with self._lock:
-            return self._current_locked()[0] is None
+        """True when no account is usable right now: callers stop retrying."""
+        return self.current()[0] is None

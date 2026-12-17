@@ -84,10 +84,9 @@ class YouTubeService:
         # cette fiche expose trim_start_time / trim_duration, donc un fragment a fabriquer
         # au lieu d'un morceau entier.
         self.rapidapi_sync_host = "youtube-video-fast-downloader-24-7.p.rapidapi.com"
-        # La cascade de comptes est inchangee. L'abonnement a cette API n'existe pour
-        # l'instant que sur le compte 777asthma (RAPIDAPI_KEY_POOL_2) : le slot 1 repondra
-        # donc 403, le rotateur le retirera et passera au suivant tout seul, sans qu'on ait
-        # a coder le cas. Abonner les autres comptes plus tard ne demandera aucun code.
+        # Le rotateur prend toujours le premier compte utilisable de la liste. Un compte non
+        # abonne a cette API repond 403 et est redemande une heure plus tard : l'abonner sur
+        # RapidAPI suffit, sans code ni redemarrage.
         self.sync_key_rotator = KeyRotator('youtube-video-fast-downloader-24-7',
                                            'prodconnect512@gmail.com', 'RAPIDAPI_KEY')
 
@@ -356,9 +355,11 @@ class YouTubeService:
             if resp.status_code in (403, 429):
                 logger.warning(f"⚠️ [dl] {resp.status_code} on '{label}': {resp.text[:160]}")
                 if not switched:
-                    reason = ('is not subscribed to this API' if resp.status_code == 403
-                              else 'is out of monthly quota')
-                    self.sync_key_rotator.mark_unusable(label, reason)
+                    throttled = resp.status_code == 429
+                    self.sync_key_rotator.mark_unusable(
+                        label,
+                        'is rate limited' if throttled else 'is not subscribed to this API',
+                        throttled=throttled)
                 continue
 
             r = resp

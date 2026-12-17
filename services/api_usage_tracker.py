@@ -7,18 +7,15 @@ from datetime import datetime, timezone
 logger = logging.getLogger(__name__)
 
 # How long a 403 ("not subscribed to this API") keeps a key out of rotation before it's
-# worth probing again. Unlike quota exhaustion, there is no clock RapidAPI reports for
-# this — a human can fix the subscription at any moment — so this is a flat cooldown
-# rather than a real deadline. Cheap insurance: at most one wasted 403 every 6h per key
-# instead of that key being blind-skipped forever until someone remembers to clear its
-# row in Supabase by hand.
-_RESUBSCRIBE_RECHECK_S = 6 * 3600
+# worth asking again. Unlike quota exhaustion, there is no clock RapidAPI reports for
+# this — a human can subscribe the account at any moment — so this is a flat cooldown
+# rather than a real deadline. A 403 spends no quota, so an hour costs one quick refusal.
+RESUBSCRIBE_RECHECK_S = 3600
 
 
 def _parse_updated_at(value):
     """Best-effort parse of a PostgREST timestamp. Returns None on anything unparseable
-    so the caller can fall back to the old, safe "treat as still spent" behaviour rather
-    than silently un-spending a key it can't actually reason about the age of."""
+    so the caller can fall back to a flat cooldown."""
     if not value:
         return None
     try:
@@ -109,12 +106,12 @@ def record_key_unusable(api_name, key_label):
 
     Un 403 RapidAPI ("You are not subscribed to this API") ne porte AUCUN en-tete
     x-ratelimit. record_api_usage n'ecrit donc jamais de ligne pour ce couple, et
-    fetch_spent_labels, qui selectionne sur remaining <= 1, ne peut pas le retrouver. La
+    fetch_spent_until, qui selectionne sur remaining <= 1, ne peut pas le retrouver. La
     consequence se voyait dans les journaux du 20/08 : le rotateur redecouvrait a CHAQUE
     demarrage de processus que prodconnect512 n'est pas abonne, au prix d'un aller-retour
     perdu et d'un WARNING trompeur, alors que la reponse etait connue depuis la veille.
 
-    remaining = 0 est le vocabulaire que fetch_spent_labels comprend deja : on ne lui
+    remaining = 0 est le vocabulaire que fetch_spent_until comprend deja : on ne lui
     apprend pas un nouveau concept, on ecrit dans le sien. limit_value reste nul, ce qui
     distingue une cle non abonnee d'une cle a quota epuise si on lit la table a la main.
     """
@@ -147,35 +144,25 @@ def record_key_unusable(api_name, key_label):
                        f"({row['key_label']}): {e}")
 
 
-def fetch_spent_labels(api_name, floor=1):
-    """Key labels this API has already been told are out of quota, read back from the same
-    table record_api_usage writes to — MINUS whichever of those have plausibly become
-    usable again since they were last recorded, so a fixed subscription or a monthly quota
-    reset is picked up on the next restart instead of the key staying blind-skipped forever.
+def fetch_spent_until(api_name, floor=1):
+    """{key_label: epoch seconds at which it may be used again} for the accounts this API has
+    already been told are out of quota or not subscribed, read back from the table
+    record_api_usage writes to. Accounts whose time is already over are left out.
 
     Exists so a fresh process doesn't have to rediscover, one wasted request at a time, what
-    the previous one already learned. Without it every container restart sent the rotator
-    back to the first key in the list, and if that key was spent, every scan opened by
-    burning requests on it before moving on.
+    the previous one already learned.
 
-    Two different reasons a row can read remaining <= floor, aged differently:
-      * Genuine quota exhaustion (limit_value set, reset_seconds set): RapidAPI itself told
-        us how many seconds were left, as of updated_at. Past that real deadline the quota
-        has almost certainly reset — worth trying again.
-      * "Not subscribed" (limit_value NULL — see record_key_unusable): no clock applies,
-        since a human can fix the subscription at any moment. Re-probed on a flat
-        _RESUBSCRIBE_RECHECK_S cooldown instead of never again.
+    Two different reasons a row can read remaining <= floor:
+      * Quota exhaustion (limit_value and reset_seconds set): RapidAPI itself said, as of
+        updated_at, how many seconds were left before the reset. That is the date.
+      * "Not subscribed" (limit_value NULL, see record_key_unusable): no clock applies, the
+        account is asked again RESUBSCRIBE_RECHECK_S after the refusal.
 
-    Found live 2026-09-14: every pool account except one had been sitting on a Sept-11 403
-    with nothing to ever re-try them, so subscribing a fixed account on RapidAPI's side
-    would otherwise have changed nothing until someone manually cleared its row by hand.
-
-    Returns a set of labels. On any read failure, or for a row whose age can't be
-    determined, degrades to the old "still spent" behaviour rather than wrongly un-spending
-    a key that might still be dead.
+    A row whose date can't be read is asked again after RESUBSCRIBE_RECHECK_S, never left out
+    forever. Any read failure returns {}: the rotation then relearns from the live answers.
     """
     if not _SUPABASE_URL or not _SUPABASE_KEY:
-        return set()
+        return {}
     try:
         r = requests.get(
             f"{_SUPABASE_URL}/rest/v1/api_usage_status",
@@ -185,39 +172,25 @@ def fetch_spent_labels(api_name, floor=1):
             timeout=5,
         )
         if r.status_code != 200:
-            return set()
+            return {}
 
-        now = datetime.now(timezone.utc)
-        spent = set()
+        now = datetime.now(timezone.utc).timestamp()
+        out = {}
         for row in (r.json() or []):
             label = row.get("key_label")
             if not label:
                 continue
-
             recorded_at = _parse_updated_at(row.get("updated_at"))
-            if recorded_at is None:
-                spent.add(label)
-                continue
-
-            age_s = (now - recorded_at).total_seconds()
-            limit_value = row.get("limit_value")
+            recorded = recorded_at.timestamp() if recorded_at else now
             reset_seconds = row.get("reset_seconds")
-
-            if limit_value is not None and reset_seconds is not None:
-                if age_s >= reset_seconds:
-                    logger.info(f"⏰ {api_name}: '{label}' recorded reset window has passed "
-                                f"({int(age_s)}s ≥ {reset_seconds}s) — retrying it")
-                    continue
-            elif age_s >= _RESUBSCRIBE_RECHECK_S:
-                logger.info(f"⏰ {api_name}: '{label}' was not subscribed {int(age_s)}s ago — "
-                            f"re-checking in case that changed")
-                continue
-
-            spent.add(label)
-        return spent
+            known = row.get("limit_value") is not None and reset_seconds is not None
+            until = recorded + (reset_seconds + 60 if known else RESUBSCRIBE_RECHECK_S)
+            if until > now:
+                out[label] = until
+        return out
     except Exception as e:
         logger.warning(f"⚠️ could not read spent keys for {api_name}: {e}")
-        return set()
+        return {}
 
 
 def record_api_usage(api_name, headers, key_label=None):
