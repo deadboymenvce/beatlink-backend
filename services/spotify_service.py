@@ -548,6 +548,20 @@ class SpotifyService:
 
         return out
 
+    @staticmethod
+    def _fill_contacts_from_bio(data):
+        """Contacts the artist wrote in the bio fill the ones Spotify does not link (never replace them)."""
+        contacts = extract_contacts(data.get('bio'))
+        if not data.get('instagram_url') and contacts['instagram']:
+            data['instagram_url'] = contacts['instagram']
+            data['instagram_via_google'] = False
+        if not data.get('tiktok_url') and contacts['tiktok']:
+            data['tiktok_url'] = contacts['tiktok']
+        if not data.get('twitter_url') and contacts['twitter']:
+            data['twitter_url'] = contacts['twitter']
+        if not data.get('email') and contacts['email']:
+            data['email'] = contacts['email']
+
     def _get_artist_data_with_cache(self, artist_id, artist_name=None, min_monthly_listeners=0):
         """
         Get artist data with 24h cache
@@ -577,6 +591,10 @@ class SpotifyService:
         cached = fetch_artist_cache(artist_id)
         if cached:
             logger.info(f"✅ DB cache hit for {artist_id} — 0 RapidAPI requests")
+            # The bio is read again on a cache hit (founder, 2026-12-18): the cached contacts are those of the parser of the day the artist was
+            # first scraped, so a rule added since (a bare "@handle", 2.0.10) would never reach an artist already cached. Text only, no request.
+            cached = dict(cached)
+            self._fill_contacts_from_bio(cached)
             self.cache[artist_id] = {'data': cached, 'timestamp': time.time()}
             return cached
 
@@ -589,15 +607,7 @@ class SpotifyService:
         # artist's own declaration → reliable, treated like a linked profile (NOT flagged
         # instagram_via_google). It's also the ONLY source of TikTok, since Spotify's
         # externalLinks never carry TikTok. Runs for every artist without a linked handle.
-        contacts = extract_contacts(data.get('bio'))
-        if not data.get('instagram_url') and contacts['instagram']:
-            data['instagram_url'] = contacts['instagram']
-        if not data.get('tiktok_url') and contacts['tiktok']:
-            data['tiktok_url'] = contacts['tiktok']
-        if not data.get('twitter_url') and contacts['twitter']:
-            data['twitter_url'] = contacts['twitter']
-        if not data.get('email') and contacts['email']:
-            data['email'] = contacts['email']
+        self._fill_contacts_from_bio(data)
 
         # Name-based Instagram search — LAST resort, and ONLY for artists we've CONFIRMED have
         # >= 15 monthly listeners (was 100 until 2026-08-10; a real sample showed 60 artists
