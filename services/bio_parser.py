@@ -10,8 +10,12 @@ and only fall back to a name-based web search when the bio yields nothing.
 No LLM / no network — pure text parsing, so it adds zero latency and zero dependency to the
 scan hot path. Handles: label→handle and handle→label ("x on ig"), with or without a leading
 "@", raw profile URLs, HTML entities (&#64; → @), emoji labels, and messy separators. It is
-deliberately conservative: a bare "@handle" with no platform context is NOT guessed (that's
-how you end up returning the wrong account), matching the product rule.
+conservative with labels, but a bare "@handle" with no platform context IS read as the artist's
+Instagram (founder, 2026-12-18: "@snejanamusic ₊˚⊹♡" was ignored; most artists who write only
+"@x" in a Spotify bio mean their Instagram). It is the last Instagram source of the bio, after a
+URL and a label, and the caller uses it only when the Spotify page links no Instagram. A handle
+already labelled as TikTok or X, the end of an email address, or someone else's handle ("prod by
+@x", "feat @x", "mgmt @x") is never taken.
 
 Per-platform URL conventions differ and are respected exactly:
   Instagram → https://www.instagram.com/<handle>/      (no @)
@@ -130,6 +134,29 @@ def _find_labelled(text, labels, emojis):
     return None
 
 
+# A bare "@handle": an "@" not glued to a word (so never the "@" of an email) followed by a handle.
+_BARE_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@(" + _HANDLE + r")")
+
+
+# Words that put someone else's handle in a bio: a producer, a featured artist, a manager, a label.
+_CREDIT_RE = re.compile(r"(?:\bprod(?:uced)?\.?|\bby|\bfeat\.?|\bft\.?|\bwith|\bw/|\bx|\bmgmt|\bmanage(?:d|ment|r)?|\blabel|\bsigned(?:\s+to)?|\bbooking|&)\s*[:\-]?\s*$", re.IGNORECASE)
+
+
+def _find_bare(text, taken):
+    """The first bare "@handle" of the bio that is not already another platform's handle nor someone else's."""
+    for m in _BARE_RE.finditer(text):
+        if _CREDIT_RE.search(text[max(0, m.start() - 25):m.start()]):
+            continue
+        h = _clean_handle(m.group(1))
+        # "@gmail.com" style leftovers and handles that end like a domain are not Instagram handles.
+        if not h or re.search(r"\.(com|net|org|fr|de|io|co|me|app|link|ly)$", h, re.IGNORECASE):
+            continue
+        if h.lower() in taken:
+            continue
+        return h
+    return None
+
+
 def extract_contacts(bio_text):
     """
     Returns {'instagram': url|None, 'tiktok': url|None, 'twitter': url|None, 'email': str|None}.
@@ -163,6 +190,11 @@ def extract_contacts(bio_text):
         if m:
             tw = _clean_handle(m.group(1))
     out["twitter"] = _twitter_url(tw)
+
+    # ── Instagram, last: a bare "@handle" (see the module docstring) ──
+    if not ig:
+        ig = _find_bare(text, {x.lower() for x in (tk, tw) if x})
+        out["instagram"] = _ig_url(ig)
 
     # ── Email ──
     m = _EMAIL_RE.search(text)
