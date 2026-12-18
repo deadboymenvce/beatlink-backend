@@ -355,6 +355,20 @@ def execute_scan(youtube_url, scan_id, plan=None, min_monthly_listeners=0, trim_
                                  'dropped': [{'title': m.get('title'), 'artists': m.get('artists'), 'release_date': m.get('release_date'),
                                               'score': m.get('score')} for m in noise][:20]})
 
+        # Every window refused (2026-12-18: ACRCloud's 3003 "Request count limit exceeded" from 13:21 UTC, also 3015 QPS, 3001 key, http
+        # errors, timeouts): the beat was never heard, so the scan fails instead of telling the producer the beat has no buyers. The site
+        # debits nothing, saves no "no match", and emails the admin "Scan failed: recognition_unavailable".
+        if not matches and seg_report and all(w.get('status') == 'error' for w in seg_report):
+            codes = sorted({str(w.get('code')) for w in seg_report})
+            logger.error(f"❌ ACR Cloud refused every window: {codes}")
+            scan_log.error('acrcloud', f"ACRCloud refused every window ({', '.join(codes)}): scan failed, not 0 matches",
+                           data={'secs': acr_secs, 'segments': seg_report})
+            return {
+                'success': False,
+                'error': 'recognition_unavailable',
+                'message': f"Song recognition refused the request ({', '.join(codes)})",
+            }
+
         if not matches:
             logger.info("ℹ️ No matches found in ACR Cloud")
             scan_log.warn('acrcloud', 'ACRCloud returned 0 matches — no buyers for this beat', data={'secs': acr_secs, 'segments': seg_report})
@@ -506,7 +520,7 @@ def health():
     return jsonify({
         'status': 'healthy',
         'message': 'BeatLink API is running',
-        'version': '2.0.11'
+        'version': '2.0.12'
     }), 200
 
 
