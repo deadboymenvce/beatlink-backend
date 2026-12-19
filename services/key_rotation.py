@@ -26,6 +26,8 @@ POOL_ACCOUNTS = [
     ("deadboymenvce@gmail.com", "RAPIDAPI_KEY_POOL_6"),
     ("lemondedebrian27@gmail.com", "RAPIDAPI_KEY_POOL_7"),
     ("bryanquibo.d@gmail.com", "RAPIDAPI_KEY_POOL_8"),
+    # Added 2026-12-19 (founder): every account above had spent or lacked real-time-spotify-data-scraper since 14:11 UTC.
+    ("menace.ant1virus@gmail.com", "RAPIDAPI_KEY_POOL_9"),
 ]
 
 # A key is retried this long after the reset RapidAPI announced, so a clock a few seconds off
