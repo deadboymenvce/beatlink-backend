@@ -47,6 +47,23 @@ SEGMENT_LEN_S = 30
 # Shorter than this and a sample is just the tail of the clip: not worth an ACRCloud request.
 MIN_SEGMENT_BYTES = {'mp3': 128 * 1024, 'wav': 256 * 1024}
 
+# 2026-12-20 18:26 UTC: youtube-video-fast-downloader-24-7 went down on its own side (120 s read timeouts on every
+# account, a Cloudflare 522, a 500 after 105 s, "cURL Error: Operation timed out") and, with no second provider,
+# every scan failed after about 6 minutes. Two answers:
+#  * a provider-side failure (network error, timeout, any answer but 200, 403 or 429) sets the provider aside for
+#    SYNC_DOWN_PAUSE_S: the next scans skip it at once instead of waiting 2 x 120 s for the same failure;
+#  * the full track is then taken from youtube-mp3-audio-video-downloader (/get_mp3_download_link), the provider
+#    used before 2026-08-20, and the samples are cut from it locally. Measured that evening: link in 3.8 s, the
+#    2.7 MB MP3 of the beat that had failed served 47.5 s later. One request of its quota per beat; only the
+#    accounts subscribed to it answer (777asthma on 2026-12-20, Basic plan, 100 a month), the others 403.
+SYNC_DOWN_PAUSE_S = 5 * 60
+FALLBACK_HOST = "youtube-mp3-audio-video-downloader.p.rapidapi.com"
+FALLBACK_PREP_BUDGET_S = 150
+FALLBACK_POLL_EVERY_S = 4
+# A beat whose fallback download just failed is not asked again for this long (the segments path and the single
+# sample path would otherwise spend two requests and two waits on the same failure).
+FALLBACK_RETRY_AFTER_S = 10 * 60
+
 def _iso8601_seconds(duration):
     """PT4M13S → 253. Returns 0 for anything unparseable, which drops the video rather
     than letting an unknown length through as if it were a full beat."""
@@ -89,6 +106,11 @@ class YouTubeService:
         # RapidAPI suffit, sans code ni redemarrage.
         self.sync_key_rotator = KeyRotator('youtube-video-fast-downloader-24-7',
                                            'prodconnect512@gmail.com', 'RAPIDAPI_KEY')
+        # The second provider, used only while the first is set aside (see SYNC_DOWN_PAUSE_S).
+        self.fallback_key_rotator = KeyRotator('youtube-mp3-audio-video-downloader',
+                                               'prodconnect512@gmail.com', 'RAPIDAPI_KEY')
+        self._sync_down_until = 0.0
+        self._fallback_failed = {}   # video_id -> epoch of its last failed fallback download
 
         if self.api_key:
             logger.info("✅ YOUTUBE_API_KEY configured")
@@ -333,6 +355,14 @@ class YouTubeService:
         # qui a fait echouer tous les scans le 19/09 : un seul timeout de 120 s sur le
         # premier compte terminait le telechargement (return False immediat), sans jamais
         # essayer les 6 autres comptes du pool alors qu'ils etaient disponibles.
+        # Depuis le 20/12 un timeout ou une erreur reseau ne passe plus au compte suivant : la
+        # panne du 20/12 etait celle du fournisseur (120 s sur chaque compte). Il est mis de cote
+        # (SYNC_DOWN_PAUSE_S) et le second fournisseur prend le relais (_fetch_full_via_fallback).
+        # Le 403 et le 429, eux, restent propres au compte et font toujours tourner la liste.
+        if time.time() < self._sync_down_until:
+            logger.warning(f"⏭️ [dl] {self.rapidapi_sync_host} set aside for {int(self._sync_down_until - time.time())}s more "
+                           f"(provider-side failure), skipped for {video_id}")
+            return False
         t_req0 = time.time()
         r = None
         for label, key in self.sync_key_rotator.usable_accounts():
@@ -347,8 +377,11 @@ class YouTubeService:
                 # repondre, il bloque donc ~18 s, parfois plus sur une longue video.
                 resp = requests.get(url, headers=headers, timeout=(10, 120))
             except requests.exceptions.RequestException as e:
-                logger.warning(f"⚠️ [dl] Request failed on '{label}': {e} — trying next account")
-                continue
+                # A timeout or a network error is the provider's, not the account's: another account of the same
+                # provider meets the same failure (2026-12-20: 120 s on each), so it is set aside and the caller
+                # goes to the fallback provider.
+                self._set_sync_down(f"request failed on '{label}': {e}")
+                return False
 
             switched = self.sync_key_rotator.note_response(resp.headers, used_label=label)
 
@@ -371,7 +404,7 @@ class YouTubeService:
             return False
 
         if r.status_code != 200:
-            logger.warning(f"⚠️ [dl] Non-200: {r.status_code} - {r.text[:200]}")
+            self._set_sync_down(f"non-200: {r.status_code} - {r.text[:200]}")
             return False
 
         try:
@@ -433,6 +466,88 @@ class YouTubeService:
             time.sleep(POLL_EVERY_S)
 
         logger.error(f"❌ [dl] file never became available within {prep_budget}s")
+        return False
+
+    def _set_sync_down(self, why):
+        self._sync_down_until = time.time() + SYNC_DOWN_PAUSE_S
+        logger.warning(f"⚠️ [dl] {self.rapidapi_sync_host} set aside for {SYNC_DOWN_PAUSE_S}s, {why}")
+
+    def _fetch_full_via_fallback(self, video_id, raw_path):
+        """The whole track as an MP3 from the second provider (FALLBACK_HOST), into raw_path. True when written.
+
+        GET /get_mp3_download_link/{id} answers at once with two links to a file it is still building (404 until
+        ready, like the first provider), so the links are polled up to FALLBACK_PREP_BUDGET_S."""
+        failed_at = self._fallback_failed.get(video_id)
+        if failed_at and time.time() - failed_at < FALLBACK_RETRY_AFTER_S:
+            logger.warning(f"⏭️ [dl-fb] {video_id} failed on the fallback {int(time.time() - failed_at)}s ago, not asked again")
+            return False
+        url = f"https://{FALLBACK_HOST}/get_mp3_download_link/{video_id}?quality=low"
+        t_req0 = time.time()
+        r = None
+        for label, key in self.fallback_key_rotator.usable_accounts():
+            try:
+                logger.info(f"🛟 [dl-fb] Requesting download link: id={video_id} (account: {label})")
+                resp = requests.get(url, headers={'x-rapidapi-host': FALLBACK_HOST, 'x-rapidapi-key': key}, timeout=(10, 60))
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"⚠️ [dl-fb] Request failed on '{label}': {e}")
+                break
+            switched = self.fallback_key_rotator.note_response(resp.headers, used_label=label)
+            if resp.status_code in (403, 429):
+                logger.warning(f"⚠️ [dl-fb] {resp.status_code} on '{label}': {resp.text[:160]}")
+                if not switched:
+                    throttled = resp.status_code == 429
+                    self.fallback_key_rotator.mark_unusable(
+                        label, 'is rate limited' if throttled else 'is not subscribed to this API', throttled=throttled)
+                continue
+            r = resp
+            break
+        req_secs = time.time() - t_req0
+
+        links = []
+        if r is not None and r.status_code == 200:
+            try:
+                data = r.json()
+                links = [u for u in (data.get('file'), data.get('reserved_file')) if u]
+            except ValueError:
+                pass
+        if not links:
+            detail = 'no usable account' if r is None else f'{r.status_code} - {r.text[:200]}'
+            logger.error(f"❌ [dl-fb] no download link for {video_id}: {detail}")
+            self._fallback_failed[video_id] = time.time()
+            return False
+
+        started = time.time()
+        attempt = 0
+        while time.time() - started < FALLBACK_PREP_BUDGET_S:
+            attempt += 1
+            for i, link in enumerate(links):
+                try:
+                    fr = requests.get(link, timeout=(10, 120), stream=True)
+                except requests.exceptions.RequestException as e:
+                    logger.warning(f"⚠️ [dl-fb] host {i} failed: {e}")
+                    continue
+                if fr.status_code != 200:
+                    fr.close()
+                    continue        # 404: still being built
+                t_tx = time.time()
+                written = 0
+                with open(raw_path, 'wb') as f:
+                    for chunk in fr.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            written += len(chunk)
+                fr.close()
+                if written == 0:
+                    continue
+                self._tl.timing = {'request': round(req_secs, 1), 'prep_wait': round(t_tx - started, 1),
+                                   'transfer': round(time.time() - t_tx, 1), 'kb': written // 1024, 'provider': 'fallback'}
+                logger.info(f"✅ [dl-fb] downloaded {video_id} after {attempt} poll(s), {int(time.time() - started)}s "
+                            f"({written // 1024} KB)")
+                return True
+            time.sleep(FALLBACK_POLL_EVERY_S)
+
+        logger.error(f"❌ [dl-fb] file of {video_id} never became available within {FALLBACK_PREP_BUDGET_S}s")
+        self._fallback_failed[video_id] = time.time()
         return False
 
     def _to_acr_sample(self, raw_path, video_id):
@@ -505,12 +620,18 @@ class YouTubeService:
         out = []
         try:
             logger.info(f"🎵 Downloading one {span}s clip for {len(starts)} segments of {video_id}...")
+            offset = first   # where raw_path starts in the track
             if not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start=first, trim_duration=span):
-                return None
+                # Only while the first provider is set aside: any other failure of the long clip (a file that never
+                # came, 08/12) still falls back to its single 30 s sample first, as before.
+                # The whole track from the second provider: the windows are cut at their own time in it.
+                if time.time() >= self._sync_down_until or not self._fetch_full_via_fallback(video_id, raw_path):
+                    return None
+                offset = 0
             if not os.path.exists(raw_path) or os.path.getsize(raw_path) == 0:
                 return None
             for i, s in enumerate(starts):
-                path = self._encode_sample(raw_path, video_id, ss=s - first, tag=f'_seg{i}', min_bytes=MIN_SEGMENT_BYTES)
+                path = self._encode_sample(raw_path, video_id, ss=s - offset, tag=f'_seg{i}', min_bytes=MIN_SEGMENT_BYTES)
                 if path:
                     out.append({'start': s, 'path': path})
                 else:
@@ -560,11 +681,15 @@ class YouTubeService:
 
         try:
             logger.info(f"🎵 Downloading audio for {video_id}...")
+            ss = 0
             if not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start):
-                logger.error("❌ Audio download failed")
-                return None
+                # The whole track from the second provider: the 30 seconds are cut where the first one would have.
+                if not self._fetch_full_via_fallback(video_id, raw_path):
+                    logger.error("❌ Audio download failed")
+                    return None
+                ss = TRIM_START_S if trim_start is None else trim_start
             t_enc = time.time()
-            sample = self._to_acr_sample(raw_path, video_id)
+            sample = self._to_acr_sample(raw_path, video_id) if ss == 0 else self._encode_sample(raw_path, video_id, ss=ss)
             if isinstance(getattr(self._tl, 'timing', None), dict):
                 self._tl.timing['encode'] = round(time.time() - t_enc, 1)
             return sample
