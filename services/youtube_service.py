@@ -104,11 +104,16 @@ class YouTubeService:
         # Le rotateur prend toujours le premier compte utilisable de la liste. Un compte non
         # abonne a cette API repond 403 et est redemande une heure plus tard : l'abonner sur
         # RapidAPI suffit, sans code ni redemarrage.
+        # Since 2026-12-20 (founder: "on peut arreter les rotations et ce focus sur ryuk"), every download goes through ryuklol724,
+        # the account on the Pro plan (12,000 a month, renews on the 19th), and through no other account. Before, the rotation took
+        # the first usable account of prodconnect512 > 777asthma > ... > ryuklol724: when 777asthma's free quota reset, it took the
+        # downloads back, timed out on Wiktor's scan of 20:19 UTC and failed it while ryuklol724 had 11,950 left.
         self.sync_key_rotator = KeyRotator('youtube-video-fast-downloader-24-7',
-                                           'prodconnect512@gmail.com', 'RAPIDAPI_KEY')
-        # The second provider, used only while the first is set aside (see SYNC_DOWN_PAUSE_S).
+                                           'ryuklol724@gmail.com', 'RAPIDAPI_KEY_POOL_4', use_pool=False)
+        # The second provider, used only while the first is set aside (see SYNC_DOWN_PAUSE_S). One account, the only one subscribed
+        # to it (777asthma, Basic plan, 100 a month): no rotation through accounts that answer 403 either.
         self.fallback_key_rotator = KeyRotator('youtube-mp3-audio-video-downloader',
-                                               'prodconnect512@gmail.com', 'RAPIDAPI_KEY')
+                                               '777asthma@gmail.com', 'RAPIDAPI_KEY_POOL_2', use_pool=False)
         self._sync_down_until = 0.0
         self._fallback_failed = {}   # video_id -> epoch of its last failed fallback download
 

@@ -60,11 +60,12 @@ class KeyRotator:
     two APIs rotating through the same physical accounts still track and switch independently.
     """
 
-    def __init__(self, api_name, primary_label, primary_env_var):
+    def __init__(self, api_name, primary_label, primary_env_var, use_pool=True):
         self.api_name = api_name
-        accounts = [(primary_label, os.getenv(primary_env_var))] + [
+        # use_pool=False: this one account only, no rotation (the downloader on its paid account since 2026-12-20, engine 2.0.15).
+        accounts = [(primary_label, os.getenv(primary_env_var))] + ([
             (label, os.getenv(env_var)) for label, env_var in POOL_ACCOUNTS
-        ]
+        ] if use_pool else [])
         # Drop any slot whose env var isn't set yet, so the pool can be filled in gradually
         # without the rotator ever handing back an empty key.
         self.accounts = [(label, key) for label, key in accounts if key]
