@@ -31,7 +31,10 @@ class SpotifyService:
         # services/key_rotation.py) once each one's own quota reports it's nearly spent.
         # Buys time against the cycle running dry — doesn't remove the underlying need to
         # raise a real tier eventually.
-        self.key_rotator = KeyRotator('real-time-spotify-data-scraper', 'Primary', 'RAPIDAPI_KEY_SPOTIFY')
+        # Since 2026-12-20 (founder: "on peut arreter les rotations et ce focus sur ryuk"): the Pro plan on ryuklol724 (20 USD a
+        # month, 25,000 requests) and no other account. Every free account of the pool was spent at 17:38 UTC that day, so every new
+        # artist came back with 0 listeners and no contact.
+        self.key_rotator = KeyRotator('real-time-spotify-data-scraper', 'ryuklol724@gmail.com', 'RAPIDAPI_KEY_POOL_4', use_pool=False)
         # Instagram fallback when Spotify has no linked profile (1000/month budget)
         self.google_search_key = os.getenv("RAPIDAPI_KEY_GOOGLE_SEARCH")
         self.token = None
