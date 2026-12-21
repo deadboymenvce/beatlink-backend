@@ -116,6 +116,7 @@ class YouTubeService:
                                                '777asthma@gmail.com', 'RAPIDAPI_KEY_POOL_2', use_pool=False)
         self._sync_down_until = 0.0
         self._fallback_failed = {}   # video_id -> epoch of its last failed fallback download
+        self._sync_failed = {}       # video_id -> epoch of the first provider's last 4xx on it (that video only)
 
         if self.api_key:
             logger.info("✅ YOUTUBE_API_KEY configured")
@@ -368,6 +369,10 @@ class YouTubeService:
             logger.warning(f"⏭️ [dl] {self.rapidapi_sync_host} set aside for {int(self._sync_down_until - time.time())}s more "
                            f"(provider-side failure), skipped for {video_id}")
             return False
+        if self._sync_failed_on(video_id):
+            logger.warning(f"⏭️ [dl] {video_id} refused by {self.rapidapi_sync_host} "
+                           f"{int(time.time() - self._sync_failed[video_id])}s ago, not asked again")
+            return False
         t_req0 = time.time()
         r = None
         for label, key in self.sync_key_rotator.usable_accounts():
@@ -409,6 +414,13 @@ class YouTubeService:
             return False
 
         if r.status_code != 200:
+            # 2026-12-21 (engine 2.0.17): a 4xx answers for this video only (05:10 UTC: a 404 on a public video that both
+            # providers could not fetch from YouTube), so the provider stays in use for every other scan and only this
+            # video goes to the fallback. A 5xx or a timeout is the provider's and still sets it aside.
+            if 400 <= r.status_code < 500:
+                self._sync_failed[video_id] = time.time()
+                logger.warning(f"⚠️ [dl] {r.status_code} for {video_id} only, provider kept: {r.text[:200]}")
+                return False
             self._set_sync_down(f"non-200: {r.status_code} - {r.text[:200]}")
             return False
 
@@ -472,6 +484,11 @@ class YouTubeService:
 
         logger.error(f"❌ [dl] file never became available within {prep_budget}s")
         return False
+
+    def _sync_failed_on(self, video_id):
+        """True while the first provider's last 4xx on this video is under FALLBACK_RETRY_AFTER_S old."""
+        failed_at = self._sync_failed.get(video_id)
+        return bool(failed_at) and time.time() - failed_at < FALLBACK_RETRY_AFTER_S
 
     def _set_sync_down(self, why):
         self._sync_down_until = time.time() + SYNC_DOWN_PAUSE_S
@@ -630,7 +647,9 @@ class YouTubeService:
                 # Only while the first provider is set aside: any other failure of the long clip (a file that never
                 # came, 08/12) still falls back to its single 30 s sample first, as before.
                 # The whole track from the second provider: the windows are cut at their own time in it.
-                if time.time() >= self._sync_down_until or not self._fetch_full_via_fallback(video_id, raw_path):
+                # Since 2.0.17, also when the first provider refused this video alone (a 4xx): the fallback is asked at once.
+                if (time.time() >= self._sync_down_until and not self._sync_failed_on(video_id)) \
+                        or not self._fetch_full_via_fallback(video_id, raw_path):
                     return None
                 offset = 0
             if not os.path.exists(raw_path) or os.path.getsize(raw_path) == 0:
