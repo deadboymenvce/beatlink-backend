@@ -60,6 +60,13 @@ SYNC_DOWN_PAUSE_S = 5 * 60
 FALLBACK_HOST = "youtube-mp3-audio-video-downloader.p.rapidapi.com"
 FALLBACK_PREP_BUDGET_S = 150
 FALLBACK_POLL_EVERY_S = 4
+# 2026-12-21 (engine 2.0.18): from 17:27 UTC both providers above failed on every video (the first one 500, 429 "Maximum
+# proxy retries" or 120 s timeouts; FALLBACK_HOST 404 on every video), for more than two hours. They share one infrastructure
+# (see __init__), so they fall together. youtube-mp3-2025 serves its files from another CDN (cdn-ytb-*.zm.io.vn) and kept
+# working: measured at 19:40 UTC on b3fNM7W_JT4, a beat both others had failed, link in 5.4 s and the 2.95 MB M4A 50 s later.
+# It is the provider this engine used before 2026-08-20 (commits 1b5add0, 89b8afc). Asked first among the fallbacks, on
+# 777asthma (Basic plan, 300 a month on 2026-12-21) then the other accounts subscribed to it.
+MP3_2025_HOST = "youtube-mp3-2025.p.rapidapi.com"
 # A beat whose fallback download just failed is not asked again for this long (the segments path and the single
 # sample path would otherwise spend two requests and two waits on the same failure).
 FALLBACK_RETRY_AFTER_S = 10 * 60
@@ -114,6 +121,9 @@ class YouTubeService:
         # to it (777asthma, Basic plan, 100 a month): no rotation through accounts that answer 403 either.
         self.fallback_key_rotator = KeyRotator('youtube-mp3-audio-video-downloader',
                                                '777asthma@gmail.com', 'RAPIDAPI_KEY_POOL_2', use_pool=False)
+        # The third provider (MP3_2025_HOST), asked first while the first one is set aside. A free account answers 403 when it is not
+        # subscribed and is skipped for an hour, so the pool costs nothing on the accounts that are not.
+        self.mp3_2025_key_rotator = KeyRotator('youtube-mp3-2025', '777asthma@gmail.com', 'RAPIDAPI_KEY_POOL_2', use_pool=True)
         self._sync_down_until = 0.0
         self._fallback_failed = {}   # video_id -> epoch of its last failed fallback download
         self._sync_failed = {}       # video_id -> epoch of the first provider's last 4xx on it (that video only)
@@ -503,6 +513,8 @@ class YouTubeService:
         if failed_at and time.time() - failed_at < FALLBACK_RETRY_AFTER_S:
             logger.warning(f"⏭️ [dl-fb] {video_id} failed on the fallback {int(time.time() - failed_at)}s ago, not asked again")
             return False
+        if self._fetch_full_via_mp3_2025(video_id, raw_path):
+            return True
         url = f"https://{FALLBACK_HOST}/get_mp3_download_link/{video_id}?quality=low"
         t_req0 = time.time()
         r = None
@@ -570,6 +582,79 @@ class YouTubeService:
 
         logger.error(f"❌ [dl-fb] file of {video_id} never became available within {FALLBACK_PREP_BUDGET_S}s")
         self._fallback_failed[video_id] = time.time()
+        return False
+
+    def _fetch_full_via_mp3_2025(self, video_id, raw_path):
+        """The whole track as an M4A from MP3_2025_HOST, into raw_path. True when written.
+
+        GET /v1/social/youtube/audio answers with linkDownload (or linkStream), a file it may still be building (404 until
+        ready), so the link is polled up to FALLBACK_PREP_BUDGET_S, like the other fallback."""
+        url = f"https://{MP3_2025_HOST}/v1/social/youtube/audio"
+        params = {'id': video_id, 'ext': 'm4a', 'quality': '128kbps'}
+        t_req0 = time.time()
+        r = None
+        for label, key in self.mp3_2025_key_rotator.usable_accounts():
+            try:
+                logger.info(f"🛟 [dl-25] Requesting download link: id={video_id} (account: {label})")
+                resp = requests.get(url, params=params, headers={'x-rapidapi-host': MP3_2025_HOST, 'x-rapidapi-key': key},
+                                    timeout=(10, 60))
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"⚠️ [dl-25] Request failed on '{label}': {e}")
+                break
+            switched = self.mp3_2025_key_rotator.note_response(resp.headers, used_label=label)
+            if resp.status_code in (403, 429):
+                logger.warning(f"⚠️ [dl-25] {resp.status_code} on '{label}': {resp.text[:160]}")
+                if not switched:
+                    throttled = resp.status_code == 429
+                    self.mp3_2025_key_rotator.mark_unusable(
+                        label, 'is rate limited' if throttled else 'is not subscribed to this API', throttled=throttled)
+                continue
+            r = resp
+            break
+        req_secs = time.time() - t_req0
+
+        link = None
+        if r is not None and r.status_code == 200:
+            try:
+                data = r.json()
+                link = data.get('linkDownload') or data.get('linkStream')
+            except ValueError:
+                pass
+        if not link:
+            detail = 'no usable account' if r is None else f'{r.status_code} - {r.text[:200]}'
+            logger.error(f"❌ [dl-25] no download link for {video_id}: {detail}")
+            return False
+
+        started = time.time()
+        attempt = 0
+        while time.time() - started < FALLBACK_PREP_BUDGET_S:
+            attempt += 1
+            try:
+                fr = requests.get(link, timeout=(10, 120), stream=True, headers={'User-Agent': 'Mozilla/5.0'})
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"⚠️ [dl-25] file request failed: {e}")
+                time.sleep(FALLBACK_POLL_EVERY_S)
+                continue
+            if fr.status_code == 200:
+                t_tx = time.time()
+                written = 0
+                with open(raw_path, 'wb') as f:
+                    for chunk in fr.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            written += len(chunk)
+                fr.close()
+                if written > 0:
+                    self._tl.timing = {'request': round(req_secs, 1), 'prep_wait': round(t_tx - started, 1),
+                                       'transfer': round(time.time() - t_tx, 1), 'kb': written // 1024, 'provider': 'mp3-2025'}
+                    logger.info(f"✅ [dl-25] downloaded {video_id} after {attempt} poll(s), {int(time.time() - started)}s "
+                                f"({written // 1024} KB)")
+                    return True
+            else:
+                fr.close()      # 404: still being built
+            time.sleep(FALLBACK_POLL_EVERY_S)
+
+        logger.error(f"❌ [dl-25] file of {video_id} never became available within {FALLBACK_PREP_BUDGET_S}s")
         return False
 
     def _to_acr_sample(self, raw_path, video_id):
