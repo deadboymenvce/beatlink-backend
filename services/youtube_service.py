@@ -67,6 +67,8 @@ FALLBACK_POLL_EVERY_S = 4
 # It is the provider this engine used before 2026-08-20 (commits 1b5add0, 89b8afc). Asked first among the fallbacks, on
 # 777asthma (Basic plan, 300 a month on 2026-12-21) then the other accounts subscribed to it.
 MP3_2025_HOST = "youtube-mp3-2025.p.rapidapi.com"
+MP3_2025_ASKS = 3            # asks per download, each on the next account ("Not found data" at random, 2026-12-21)
+MP3_2025_ASK_AGAIN_S = 6     # wait before the next ask
 # A beat whose fallback download just failed is not asked again for this long (the segments path and the single
 # sample path would otherwise spend two requests and two waits on the same failure).
 FALLBACK_RETRY_AFTER_S = 10 * 60
@@ -593,7 +595,16 @@ class YouTubeService:
         params = {'id': video_id, 'ext': 'm4a', 'quality': '128kbps'}
         t_req0 = time.time()
         r = None
+        link = None
+        # 2026-12-21: it answers 200 {"error":true,"status":404,"message":"Not found data"} at random for videos that exist
+        # (xdnTvWkTZzQ at 22:08, qQV9cOyofmU twice on one account at 22:43 and 22:55, both fine on a later ask or another
+        # account), which failed 5 scans. Such an answer is asked again on the next account, MP3_2025_ASKS times in all.
+        asks = 0
         for label, key in self.mp3_2025_key_rotator.usable_accounts():
+            if asks >= MP3_2025_ASKS:
+                break
+            if asks:
+                time.sleep(MP3_2025_ASK_AGAIN_S)
             try:
                 logger.info(f"🛟 [dl-25] Requesting download link: id={video_id} (account: {label})")
                 resp = requests.get(url, params=params, headers={'x-rapidapi-host': MP3_2025_HOST, 'x-rapidapi-key': key},
@@ -610,16 +621,19 @@ class YouTubeService:
                         label, 'is rate limited' if throttled else 'is not subscribed to this API', throttled=throttled)
                 continue
             r = resp
-            break
+            asks += 1
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                    link = data.get('linkDownload') or data.get('linkStream')
+                except ValueError:
+                    pass
+            if link:
+                break
+            logger.warning(f"⚠️ [dl-25] no link for {video_id} on '{label}' (ask {asks}/{MP3_2025_ASKS}): "
+                           f"{resp.status_code} - {resp.text[:120]}")
         req_secs = time.time() - t_req0
 
-        link = None
-        if r is not None and r.status_code == 200:
-            try:
-                data = r.json()
-                link = data.get('linkDownload') or data.get('linkStream')
-            except ValueError:
-                pass
         if not link:
             detail = 'no usable account' if r is None else f'{r.status_code} - {r.text[:200]}'
             logger.error(f"❌ [dl-25] no download link for {video_id}: {detail}")
