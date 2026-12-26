@@ -69,6 +69,24 @@ FALLBACK_POLL_EVERY_S = 4
 MP3_2025_HOST = "youtube-mp3-2025.p.rapidapi.com"
 MP3_2025_ASKS = 3            # asks per download, each on the next account ("Not found data" at random, 2026-12-21)
 MP3_2025_ASK_AGAIN_S = 6     # wait before the next ask
+# 2026-12-26 (engine 2.0.20): youtube-mp36 (rapidapi.com/niketagup/api/youtube-mp36) is asked FIRST. Measured that day on
+# type beats never scanned by BeatLink: the whole track as an MP3 128 kbps in 0.4 to 4.6 s (median 0.85 s, 10 of 10) when the
+# provider had already converted it, 3.7 to 10 s (6 of 6) for videos uploaded under an hour before, against about 50 s for the
+# fast-downloader above (36 s before it even answers, 18 s in August). GET /dl?id= answers status "processing" until the file
+# is built (ask again after 1 s, its own documentation), then "ok" with a link. The link answers 404 unless the request carries
+# a browser User-Agent AND its Referer (the provider's anti-hotlink rule, its tutorial "how to whitelist and solve 404"); that
+# is why it was rejected on 2026-12-21. On ryuklol724 (founder, 2026-12-26: free plan, 300 requests a month, every "processing"
+# poll is one; he upgrades to Pro, 20 USD for 300,000, when it gets close). Its quota headers are singular
+# (X-RateLimit-Request-*), renamed below so the usage row and the step-aside at 1 left work as for the other APIs: once spent,
+# every scan goes back to the providers below by itself.
+MP36_HOST = "youtube-mp36.p.rapidapi.com"
+MP36_HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+                              'Chrome/120.0 Safari/537.36',
+                'Referer': f'https://{MP36_HOST}/'}
+MP36_POLL_EVERY_S = 1
+MP36_BUDGET_S = 30           # 10 s at most on 16 measured; past 30 s the next provider is asked
+MP36_MIN_BYTES = 50 * 1024
+
 # A beat whose fallback download just failed is not asked again for this long (the segments path and the single
 # sample path would otherwise spend two requests and two waits on the same failure).
 FALLBACK_RETRY_AFTER_S = 10 * 60
@@ -126,6 +144,8 @@ class YouTubeService:
         # The third provider (MP3_2025_HOST), asked first while the first one is set aside. A free account answers 403 when it is not
         # subscribed and is skipped for an hour, so the pool costs nothing on the accounts that are not.
         self.mp3_2025_key_rotator = KeyRotator('youtube-mp3-2025', '777asthma@gmail.com', 'RAPIDAPI_KEY_POOL_2', use_pool=True)
+        # The first provider since 2026-12-26 (MP36_HOST), on ryuklol724 only, no rotation (founder, 2026-12-20).
+        self.mp36_key_rotator = KeyRotator('youtube-mp36', 'ryuklol724@gmail.com', 'RAPIDAPI_KEY_POOL_4', use_pool=False)
         self._sync_down_until = 0.0
         self._fallback_failed = {}   # video_id -> epoch of its last failed fallback download
         self._sync_failed = {}       # video_id -> epoch of the first provider's last 4xx on it (that video only)
@@ -497,6 +517,73 @@ class YouTubeService:
         logger.error(f"❌ [dl] file never became available within {prep_budget}s")
         return False
 
+    def _fetch_full_via_mp36(self, video_id, raw_path):
+        """The whole track as an MP3 from MP36_HOST, into raw_path. True when written; False sends the caller to the
+        providers it used before 2026-12-26."""
+        accounts = self.mp36_key_rotator.usable_accounts(limit=1)
+        if not accounts:
+            return False
+        label, key = accounts[0]
+        headers = {'x-rapidapi-host': MP36_HOST, 'x-rapidapi-key': key}
+        t0 = time.time()
+        polls = 0
+        link = None
+        try:
+            while time.time() - t0 < MP36_BUDGET_S:
+                polls += 1
+                resp = requests.get(f"https://{MP36_HOST}/dl", params={'id': video_id}, headers=headers, timeout=(5, 20))
+                h = resp.headers
+                self.mp36_key_rotator.note_response({
+                    'X-RateLimit-Requests-Limit': h.get('X-RateLimit-Requests-Limit') or h.get('X-RateLimit-Request-Limit'),
+                    'X-RateLimit-Requests-Remaining': h.get('X-RateLimit-Requests-Remaining') or h.get('X-RateLimit-Request-Remaining'),
+                    'X-RateLimit-Requests-Reset': h.get('X-RateLimit-Requests-Reset') or h.get('X-RateLimit-Request-Reset'),
+                }, used_label=label)
+                if resp.status_code in (403, 429):
+                    logger.warning(f"⚠️ [dl-36] {resp.status_code} on '{label}': {resp.text[:160]}")
+                    self.mp36_key_rotator.mark_unusable(label, 'is rate limited' if resp.status_code == 429
+                                                        else 'is not subscribed to this API', throttled=resp.status_code == 429)
+                    return False
+                try:
+                    data = resp.json() if resp.status_code == 200 else {}
+                except ValueError:
+                    data = {}
+                status = data.get('status')
+                if status == 'ok' and data.get('link'):
+                    link = data['link']
+                    break
+                if status != 'processing':
+                    logger.warning(f"⚠️ [dl-36] no link for {video_id}: {resp.status_code} - {resp.text[:160]}")
+                    return False
+                time.sleep(MP36_POLL_EVERY_S)
+            if not link:
+                logger.warning(f"⚠️ [dl-36] {video_id} still processing after {MP36_BUDGET_S}s ({polls} polls)")
+                return False
+            req_secs = time.time() - t0
+            t_tx = time.time()
+            written = 0
+            fr = requests.get(link, headers=MP36_HEADERS, timeout=(5, 60), stream=True)
+            ctype = fr.headers.get('content-type', '')
+            if fr.status_code != 200 or not ('audio' in ctype or 'mpeg' in ctype or 'octet-stream' in ctype):
+                logger.warning(f"⚠️ [dl-36] file of {video_id}: status={fr.status_code} type={ctype}")
+                fr.close()
+                return False
+            with open(raw_path, 'wb') as f:
+                for chunk in fr.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+                        written += len(chunk)
+            fr.close()
+            if written < MP36_MIN_BYTES:
+                logger.warning(f"⚠️ [dl-36] file of {video_id} too small ({written} bytes)")
+                return False
+            self._tl.timing = {'request': round(req_secs, 1), 'prep_wait': 0, 'transfer': round(time.time() - t_tx, 1),
+                               'kb': written // 1024, 'provider': 'mp36', 'polls': polls}
+            logger.info(f"✅ [dl-36] {video_id} in {time.time() - t0:.1f}s ({polls} poll(s), {written // 1024} KB)")
+            return True
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"⚠️ [dl-36] {video_id}: {e}")
+            return False
+
     def _sync_failed_on(self, video_id):
         """True while the first provider's last 4xx on this video is under FALLBACK_RETRY_AFTER_S old."""
         failed_at = self._sync_failed.get(video_id)
@@ -742,7 +829,9 @@ class YouTubeService:
         try:
             logger.info(f"🎵 Downloading one {span}s clip for {len(starts)} segments of {video_id}...")
             offset = first   # where raw_path starts in the track
-            if not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start=first, trim_duration=span):
+            if self._fetch_full_via_mp36(video_id, raw_path):
+                offset = 0   # the whole track (2026-12-26): each window is cut at its own time
+            elif not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start=first, trim_duration=span):
                 # Only while the first provider is set aside: any other failure of the long clip (a file that never
                 # came, 08/12) still falls back to its single 30 s sample first, as before.
                 # The whole track from the second provider: the windows are cut at their own time in it.
@@ -805,7 +894,10 @@ class YouTubeService:
         try:
             logger.info(f"🎵 Downloading audio for {video_id}...")
             ss = 0
-            if not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start):
+            if self._fetch_full_via_mp36(video_id, raw_path):
+                # The whole track (2026-12-26): the 30 seconds are cut where the trimmed clip would have started.
+                ss = TRIM_START_S if trim_start is None else trim_start
+            elif not self._fetch_raw_via_sync_api(video_id, raw_path, trim_start):
                 # The whole track from the second provider: the 30 seconds are cut where the first one would have.
                 if not self._fetch_full_via_fallback(video_id, raw_path):
                     logger.error("❌ Audio download failed")
