@@ -25,6 +25,7 @@ Per-platform URL conventions differ and are respected exactly:
 
 import html
 import re
+import unicodedata
 
 # A valid handle across IG / TikTok / Twitter: letters, digits, dot, underscore.
 _HANDLE = r"[A-Za-z0-9._]{2,30}"
@@ -169,7 +170,9 @@ def extract_contacts(bio_text):
     text = html.unescape(bio_text)  # &#64; -> @, &amp; -> & etc.
 
     # ── Instagram ──
-    ig = _find_url(text, r"(?:https?://)?(?:www\.)?instagram\.com/(" + _HANDLE + r")")
+    ig = _find_url(text, r"(?:https?://)?(?:www\.)?instagram\.com/(?:stories/)?(" + _HANDLE + r")")
+    if ig and ig.lower() in _IG_RESERVED:
+        ig = None
     if not ig:
         ig = _find_labelled(text, _LABELS["instagram"], _EMOJI_LABELS["instagram"])
     out["instagram"] = _ig_url(ig)
@@ -202,6 +205,80 @@ def extract_contacts(bio_text):
         out["email"] = m.group(0).rstrip(_TRAIL)
 
     return out
+
+
+# ── Instagram links that are not a profile, and names that do not match (engine 2.0.21, founder 2026-12-27) ──
+# A link to a story names its owner ("instagram.com/stories/<handle>/..."): it becomes that profile. A post, a reel, an invite
+# or a page of Instagram itself names no profile: no contact rather than "@p", "@invites" or "@stories" shown to a producer.
+_IG_RESERVED = {"p", "reel", "reels", "stories", "explore", "accounts", "direct", "tv", "invites", "share", "about", "legal",
+                "developer", "web", "challenge", "s", "_u", "ar", "lite", "privacy", "help", "directory", "tags", "locations"}
+
+
+def normalize_instagram_url(url):
+    """The profile URL of an Instagram link, or None when the link names no profile."""
+    if not url or not isinstance(url, str):
+        return None
+    m = re.search(r"instagram\.com/(?:_u/)?([^/?#\s]+)(?:/([^/?#\s]+))?", url, re.IGNORECASE)
+    if not m:
+        return None
+    first, second = m.group(1).lower(), (m.group(2) or "")
+    if first == "stories":
+        h = _clean_handle(second)
+        return _ig_url(h.lower()) if h and h.lower() not in _IG_RESERVED else None
+    if first in _IG_RESERVED:
+        return None
+    h = _clean_handle(m.group(1))
+    return _ig_url(h) if h else None
+
+
+def instagram_handle(url):
+    m = re.search(r"instagram\.com/([^/?#\s]+)", url or "", re.IGNORECASE)
+    return m.group(1).lower() if m else None
+
+
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "$": "s", "@": "a"})
+_EXTRA = str.maketrans({"ł": "l", "Ł": "l", "ø": "o", "Ø": "o", "đ": "d", "Đ": "d", "ß": "ss", "æ": "ae", "œ": "oe"})
+
+
+def _norm(s):
+    s = unicodedata.normalize("NFKD", (s or "").translate(_EXTRA))
+    return re.sub(r"[^a-z0-9$]", "", "".join(c for c in s if not unicodedata.combining(c)).lower())
+
+
+def _variants(s):
+    a = _norm(s).replace("$", "s")
+    b = a.translate(_LEET)
+    c = re.sub(r"[0-9]", "", a)
+    d = re.sub(r"(.)\1+", r"\1", b)
+    return {v for v in (a, b, c, d) if v}
+
+
+def name_matches_handle(name, handle, title=None):
+    """True when a handle found by searching an artist's NAME plausibly belongs to that artist. Used only for what a name search
+    returns (Google's results, a bio-link page found by it): a handle the artist linked or wrote is never checked.
+    Accepted: the name inside the handle or the handle inside the name (after accents, case, punctuation, digits as letters and
+    doubled letters are set aside); or every word of the name (3+ letters) starting in the handle with one of them whole; or the
+    search result's own title naming the artist and the handle holding the name's longest word."""
+    h = _norm(handle)
+    words = [w for w in (_norm(x) for x in re.split(r"[\s\-_.,&/+×]+", name or "")) if w]
+    whole = _norm(name)
+    if len(h) < 2 or len(whole) < 3:
+        return False
+    for n in _variants(name):
+        for hv in _variants(handle):
+            if len(n) >= 3 and n in hv:
+                return True
+            if len(hv) >= 4 and hv in n and len(hv) >= 0.6 * len(n):
+                return True
+    long_words = [w for w in words if len(w) >= 3]
+    if len(long_words) >= 2 and all(w[:3] in h for w in long_words) and any(w in h for w in long_words if len(w) >= 4):
+        return True
+    if title:
+        t = _norm(title)
+        longest = max(words, key=len) if words else ""
+        if whole in t and len(longest) >= 4 and longest in h:
+            return True
+    return False
 
 
 def has_any_contact(contacts):

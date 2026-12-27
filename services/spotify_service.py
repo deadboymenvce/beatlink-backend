@@ -7,7 +7,7 @@ import base64
 import time
 import random
 from concurrent.futures import ThreadPoolExecutor
-from services.bio_parser import extract_contacts, has_any_contact
+from services.bio_parser import extract_contacts, has_any_contact, normalize_instagram_url, instagram_handle, name_matches_handle
 from services.key_rotation import KeyRotator
 from services.api_usage_tracker import fetch_artist_cache, store_artist_cache
 
@@ -267,7 +267,8 @@ class SpotifyService:
                     for link in external_links:
                         link_name = link.get('name')
                         if link_name == 'INSTAGRAM':
-                            instagram_url = link.get('url')
+                            # A story link becomes its owner's profile; a post or an invite names no profile (2.0.21)
+                            instagram_url = normalize_instagram_url(link.get('url'))
                         elif link_name == 'TWITTER':
                             twitter_url = link.get('url')
 
@@ -501,11 +502,22 @@ class SpotifyService:
                     biolink_url = None
                     for result in (data.get('results') or []):
                         result_url = (result.get('url') or '').strip()
+                        title = result.get('title') or ''
+                        # 2.0.21 (founder, 2026-12-27): the first Instagram of the results was taken whatever its name ("Scélérat 50" got
+                        # @50cent, "Hard Rico" got @ricoverhoeven). Now a profile counts only if its handle matches the artist's name.
                         if not out['instagram_url'] and profile_re.match(result_url):
-                            out['instagram_url'] = result_url
-                            logger.info(f"✅ Google Search found Instagram for '{artist_name}': {result_url}")
+                            ig = normalize_instagram_url(result_url)
+                            if ig and name_matches_handle(artist_name, instagram_handle(ig), title):
+                                out['instagram_url'] = ig
+                                logger.info(f"✅ Google Search found Instagram for '{artist_name}': {ig}")
+                            elif ig:
+                                logger.info(f"🚫 Google Instagram rejected for '{artist_name}': {ig} (name does not match)")
                         if not biolink_url and biolink_re.match(result_url):
-                            biolink_url = result_url
+                            slug = re.sub(r'^https?://[^/]+/', '', result_url).split('/')[0].split('?')[0]
+                            if name_matches_handle(artist_name, slug, title):
+                                biolink_url = result_url
+                            else:
+                                logger.info(f"🚫 Bio-link page rejected for '{artist_name}': {result_url} (name does not match)")
                     if not out['instagram_url']:
                         logger.info(f"ℹ️ No Instagram profile in Google Search results for '{artist_name}'")
                     if biolink_url:
@@ -597,6 +609,17 @@ class SpotifyService:
             # The bio is read again on a cache hit (founder, 2026-12-18): the cached contacts are those of the parser of the day the artist was
             # first scraped, so a rule added since (a bare "@handle", 2.0.10) would never reach an artist already cached. Text only, no request.
             cached = dict(cached)
+            # 2.0.21 (founder, 2026-12-27): the cache never expires, so a wrong contact came back on every scan. The Instagram is read
+            # again by today's rules: a story link becomes its owner's profile, a post or invite is dropped, and one found by the name
+            # search (instagram_via_google) is dropped when its handle does not match the name. No request.
+            if cached.get('instagram_url'):
+                ig = normalize_instagram_url(cached['instagram_url'])
+                if ig and cached.get('instagram_via_google') and artist_name and not name_matches_handle(artist_name, instagram_handle(ig)):
+                    logger.info(f"🚫 Cached Google Instagram dropped for '{artist_name}': {ig}")
+                    ig = None
+                cached['instagram_url'] = ig
+                if not ig:
+                    cached['instagram_via_google'] = False
             self._fill_contacts_from_bio(cached)
             self.cache[artist_id] = {'data': cached, 'timestamp': time.time()}
             return cached
