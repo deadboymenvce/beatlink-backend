@@ -281,5 +281,29 @@ def name_matches_handle(name, handle, title=None):
     return False
 
 
+def name_corroborated(name, handle, texts):
+    """A second chance for a handle that name_matches_handle refused, from the other results of the SAME search (no request).
+    Artists often shorten part of their name in the handle ("Getbusy Vmonie" is @gbg.vmonie7, Get Busy Gang). Accepted only when
+    the handle holds a name word of 5+ letters AND one result's text names the artist in full (the words in order, whole words)
+    and, in that same text, the handle itself (@gbg.vmonie7) or its letters as one word (#gbgvmonie). Founder, 2026-12-27."""
+    h = _norm(handle)
+    words = [w for w in (_norm(x) for x in re.split(r"[\s\-_.,&/+×]+", name or "")) if w]
+    if not words or len(h) < 4 or not any(len(w) >= 5 and w in h for w in words):
+        return False
+    core = re.sub(r"[0-9]", "", h)
+    if len(core) < 5:
+        return False
+    phrase = re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9]*".join(re.escape(w) for w in words) + r"(?![a-z0-9])")
+    at = "@" + (handle or "").lower()
+    for t in texts or []:
+        low = unicodedata.normalize("NFKD", (t or "").lower())
+        low = "".join(c for c in low if not unicodedata.combining(c))
+        if not phrase.search(low):
+            continue
+        if at in low or any(re.sub(r"[0-9]", "", tok) == core for tok in re.findall(r"[a-z0-9]+", low)):
+            return True
+    return False
+
+
 def has_any_contact(contacts):
     return any(contacts.get(k) for k in ("instagram", "tiktok", "twitter", "email"))

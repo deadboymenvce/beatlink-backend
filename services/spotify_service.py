@@ -7,7 +7,7 @@ import base64
 import time
 import random
 from concurrent.futures import ThreadPoolExecutor
-from services.bio_parser import extract_contacts, has_any_contact, normalize_instagram_url, instagram_handle, name_matches_handle
+from services.bio_parser import extract_contacts, has_any_contact, normalize_instagram_url, instagram_handle, name_matches_handle, name_corroborated
 from services.key_rotation import KeyRotator
 from services.api_usage_tracker import fetch_artist_cache, store_artist_cache
 
@@ -500,21 +500,23 @@ class SpotifyService:
                 if response.status_code == 200:
                     data = response.json()
                     biolink_url = None
-                    for result in (data.get('results') or []):
+                    results = data.get('results') or []
+                    texts = [f"{r.get('title') or ''} {r.get('description') or ''}" for r in results]
+                    for result in results:
                         result_url = (result.get('url') or '').strip()
                         title = result.get('title') or ''
                         # 2.0.21 (founder, 2026-12-27): the first Instagram of the results was taken whatever its name ("Scélérat 50" got
                         # @50cent, "Hard Rico" got @ricoverhoeven). Now a profile counts only if its handle matches the artist's name.
                         if not out['instagram_url'] and profile_re.match(result_url):
                             ig = normalize_instagram_url(result_url)
-                            if ig and name_matches_handle(artist_name, instagram_handle(ig), title):
+                            if ig and (name_matches_handle(artist_name, instagram_handle(ig), title) or name_corroborated(artist_name, instagram_handle(ig), texts)):
                                 out['instagram_url'] = ig
                                 logger.info(f"✅ Google Search found Instagram for '{artist_name}': {ig}")
                             elif ig:
                                 logger.info(f"🚫 Google Instagram rejected for '{artist_name}': {ig} (name does not match)")
                         if not biolink_url and biolink_re.match(result_url):
                             slug = re.sub(r'^https?://[^/]+/', '', result_url).split('/')[0].split('?')[0]
-                            if name_matches_handle(artist_name, slug, title):
+                            if name_matches_handle(artist_name, slug, title) or name_corroborated(artist_name, slug, texts):
                                 biolink_url = result_url
                             else:
                                 logger.info(f"🚫 Bio-link page rejected for '{artist_name}': {result_url} (name does not match)")
